@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# Git worktree and task-state helper for the rex-coordinator agent.
+set -euo pipefail
+
+STATE_ROOT="${REX_PROJECTS_STATE:-$HOME/.local/state/rex-projects}"
+WT_ROOT="${REX_WORKTREES:-$HOME/.rex-worktrees}"
+
+usage() {
+  cat <<'EOF'
+rex-wt create <repo> <slug> [base]   fetch, create branch <slug> from origin/<base> in a new worktree; prints its path
+rex-wt remove <repo> <slug>          remove the worktree if clean and pushed (or merged); deletes the branch if merged
+rex-wt status <project> <slug>       print a task's status file
+rex-wt watch <project> [interval]    block until any task status file changes; prints the changed files
+rex-wt ls <project>                  list tasks and their states
+EOF
+  exit 2
+}
+
+default_branch() {
+  git -C "$1" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##' || echo main
+}
+
+wt_path() {
+  local repo_name
+  repo_name=$(basename "$(git -C "$1" rev-parse --show-toplevel)")
+  echo "$WT_ROOT/$repo_name/$2"
+}
+
+cmd_create() {
+  local repo=$1 slug=$2 base=${3:-}
+  [[ -n $base ]] || base=$(default_branch "$repo")
+  local path
+  path=$(wt_path "$repo" "$slug")
+  if [[ -d $path ]]; then
+    echo "$path"
+    return
+  fi
+  git -C "$repo" fetch --quiet origin "$base"
+  mkdir -p "$(dirname "$path")"
+  if git -C "$repo" show-ref --verify --quiet "refs/heads/$slug"; then
+    git -C "$repo" worktree add --quiet "$path" "$slug"
+  else
+    git -C "$repo" worktree add --quiet -b "$slug" "$path" "origin/$base"
+  fi
+  echo "$path"
+}
+
+cmd_remove() {
+  local repo=$1 slug=$2 path base
+  path=$(wt_path "$repo" "$slug")
+  base=$(default_branch "$repo")
+  if [[ ! -d $path ]]; then
+    git -C "$repo" worktree prune
+    echo "no worktree at $path"
+    return
+  fi
+  if [[ -n $(git -C "$path" status --porcelain) ]]; then
+    echo "refusing: $path has uncommitted changes" >&2
+    exit 1
+  fi
+  git -C "$repo" fetch --quiet origin
+  local merged=false
+  if git -C "$repo" merge-base --is-ancestor "$slug" "origin/$base" 2>/dev/null; then
+    merged=true
+  elif command -v gh >/dev/null &&
+    [[ $(cd "$path" && gh pr view "$slug" --json state -q .state 2>/dev/null || true) == MERGED ]]; then
+    merged=true
+  fi
+  if [[ $merged == false ]]; then
+    local upstream
+    upstream=$(git -C "$path" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)
+    if [[ -z $upstream || -n $(git -C "$path" log --oneline "$upstream..HEAD") ]]; then
+      echo "refusing: $slug has commits not pushed to its upstream" >&2
+      exit 1
+    fi
+  fi
+  git -C "$repo" worktree remove "$path"
+  if [[ $merged == true ]]; then
+    git -C "$repo" branch -D "$slug" >/dev/null
+    echo "removed $path and merged branch $slug"
+  else
+    echo "removed $path; kept pushed branch $slug"
+  fi
+}
+
+cmd_status() {
+  cat "$STATE_ROOT/$1/tasks/$2.status" 2>/dev/null || echo "STATE: unknown"
+}
+
+cmd_watch() {
+  local dir="$STATE_ROOT/$1/tasks" interval=${2:-30}
+  mkdir -p "$dir"
+  local before after
+  before=$(ls -l -T "$dir"/*.status 2>/dev/null || true)
+  while :; do
+    sleep "$interval"
+    after=$(ls -l -T "$dir"/*.status 2>/dev/null || true)
+    if [[ $after != "$before" ]]; then
+      diff <(echo "$before") <(echo "$after") | sed -n 's/^> .* //p'
+      return
+    fi
+  done
+}
+
+cmd_ls() {
+  local f
+  for f in "$STATE_ROOT/$1/tasks"/*.status; do
+    [[ -e $f ]] || continue
+    printf '%s\t%s\n' "$(basename "$f" .status)" "$(sed -n 's/^STATE: //p' "$f" | head -1)"
+  done
+}
+
+[[ $# -ge 1 ]] || usage
+sub=$1
+shift
+case $sub in
+  create) [[ $# -ge 2 ]] || usage; cmd_create "$@" ;;
+  remove) [[ $# -eq 2 ]] || usage; cmd_remove "$@" ;;
+  status) [[ $# -eq 2 ]] || usage; cmd_status "$@" ;;
+  watch) [[ $# -ge 1 ]] || usage; cmd_watch "$@" ;;
+  ls) [[ $# -eq 1 ]] || usage; cmd_ls "$@" ;;
+  *) usage ;;
+esac

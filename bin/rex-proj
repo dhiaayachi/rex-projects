@@ -1,0 +1,1058 @@
+#!/usr/bin/python3
+"""Rex project helper: one session per project with the coordinator, a live dashboard and a tab per work stream of disposable workers."""
+import argparse
+import datetime
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+HOME = os.path.expanduser("~")
+STATE_ROOT = os.environ.get("REX_PROJECTS_STATE", os.path.join(HOME, ".local/state/rex-projects"))
+REX = shutil.which("rex") or os.path.join(
+    HOME, "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex")
+GH = shutil.which("gh") or "/opt/homebrew/bin/gh"
+SELF = os.path.abspath(__file__)
+
+LIVE = ("starting", "working")
+TERMINAL = ("done", "blocked", "failed")
+FINISHED = ("done", "cleaned", "cancel", "merged", "parked")
+MAX_PANES = 4
+TICK, POLL, PR_TTL, PR_MIN, LIVE_TTL = 5, 0.5, 60, 10, 15
+LOCAL_TZ = ("America/Los_Angeles", "PT")
+
+PR_RE = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
+ANSI_RE = re.compile(r"\033\[[0-9;?]*[A-Za-z]")
+BOT_RE = re.compile(r"bot|atlantis|github-actions|copilot|claude|linear|coderabbit|cursor", re.I)
+RESET, BOLD, DIM = "\033[0m", "\033[1m", "\033[2m"
+RED, GREEN, YELLOW, BLUE, CYAN = "\033[31m", "\033[32m", "\033[33m", "\033[34m", "\033[36m"
+STYLE = {
+    "starting": (CYAN, "●", "starting"),
+    "working": (CYAN, "●", "working"),
+    "blocked": (YELLOW + BOLD, "◆", "BLOCKED"),
+    "needs_input": (YELLOW + BOLD, "◆", "NEEDS YOU"),
+    "failed": (RED + BOLD, "✗", "FAILED"),
+    "lost": (RED + BOLD, "✗", "NO PANE"),
+    "killed": (DIM, "✗", "killed"),
+    "planned": (DIM, "○", "planned"),
+    "pr_open": (BLUE, "●", "in review"),
+    "done": (GREEN, "✓", "done"),
+}
+
+
+def sdir(project, *parts):
+    return os.path.join(STATE_ROOT, project, *parts)
+
+
+def tfile(project, task, ext):
+    return sdir(project, "tasks", task + ext)
+
+
+def read_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, data):
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=1)
+    os.replace(tmp, path)
+
+
+def write_text(path, text):
+    with open(path, "w") as f:
+        f.write(text)
+
+
+def rex(*args, check=True):
+    try:
+        p = subprocess.run([REX] + list(args), capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        if check:
+            sys.exit("rex %s failed: %s" % (" ".join(args[:2]), e))
+        return None
+    if p.returncode != 0:
+        if check:
+            sys.exit("rex %s failed: %s" % (" ".join(args[:2]), (p.stderr or p.stdout).strip()))
+        return None
+    return p.stdout
+
+
+def rex_json(*args, check=True):
+    out = rex(*args, check=check)
+    try:
+        return json.loads(out) if out else None
+    except ValueError:
+        return None
+
+
+def sessions():
+    """{session_id: label}, or None when the server cannot be reached."""
+    data = rex_json("ls", "--json", check=False)
+    if data is None:
+        return None
+    return {s["session_id"]: s.get("label", "") for s in data.get("sessions") or []}
+
+
+def meta(project):
+    return read_json(sdir(project, "rex.json"), {})
+
+
+def save_meta(project, **values):
+    data = meta(project)
+    data.update(values)
+    write_json(sdir(project, "rex.json"), data)
+
+
+def title_of(project):
+    return meta(project).get("title") or project
+
+
+def session_of(project, role, live):
+    sid = meta(project).get(role + "_session")
+    if sid in live:
+        return sid
+    suffix = " workers" if role == "workers" else ""
+    labels = {title_of(project) + suffix, project + suffix}
+    for candidate, name in live.items():
+        if name in labels:
+            save_meta(project, **{role + "_session": candidate})
+            return candidate
+    return None
+
+
+def collect_rects(node, rects):
+    if isinstance(node, dict):
+        if "block_id" in node and "rect" in node:
+            rects[node["block_id"]] = node["rect"]
+        for value in node.values():
+            collect_rects(value, rects)
+    elif isinstance(node, list):
+        for value in node:
+            collect_rects(value, rects)
+
+
+def windows(sid):
+    info = rex_json("session", "inspect", sid, "--json", check=False)
+    if info is None:
+        return None
+    out = []
+    for w in info.get("windows") or []:
+        blocks = []
+        for layer in w.get("layers") or []:
+            rects = {}
+            collect_rects(layer.get("layout"), rects)
+            for b in layer.get("blocks") or []:
+                blocks.append({"id": b["block_id"], "label": b.get("label", ""),
+                               "rect": rects.get(b["block_id"]) or [0, 0, 1, 1]})
+        out.append({"id": w["window_id"], "label": w.get("label", ""), "blocks": blocks})
+    return out
+
+
+def live_workers(project, reap=False):
+    """{task: {tab, block, session}} for live worker panes, or None when unknown.
+
+    Workers run in tabs of the project's session; a separate "<title> workers" session is legacy."""
+    if not os.path.exists(sdir(project, "rex.json")):
+        return None
+    live = sessions()
+    if live is None:
+        return None
+    by_block = {b: t for t, b in (meta(project).get("panes") or {}).items()}
+    panes, legacy = {}, session_of(project, "workers", live)
+    for sid in [s for s in (session_of(project, "coordinator", live), legacy) if s]:
+        wins = windows(sid)
+        if wins is None:
+            return None
+        for w in wins:
+            for b in w["blocks"]:
+                task = by_block.get(b["id"]) or (b["label"] if sid == legacy else None)
+                if task:
+                    panes[task] = {"tab": w["label"], "block": b["id"], "session": sid}
+    if reap and legacy and not any(p["session"] == legacy for p in panes.values()):
+        rex("kill", legacy, check=False)
+    return panes
+
+
+def read_status(project, task):
+    path = tfile(project, task, ".status")
+    try:
+        with open(path) as f:
+            lines = [line.strip() for line in f.read().splitlines() if line.strip()]
+        mtime = os.path.getmtime(path)
+    except OSError:
+        return None
+    state = "?"
+    if lines and lines[0].upper().startswith("STATE:"):
+        words = lines[0][6:].split()
+        state = words[0].lower() if words else "?"
+        lines = lines[1:]
+    return {"state": state, "lines": lines, "mtime": mtime}
+
+
+def finished(state):
+    return state.startswith(FINISHED)
+
+
+def load_tasks(project, live=None):
+    """Tasks in plan order: state.json first, then status files it does not list."""
+    st = read_json(sdir(project, "state.json"), None)
+    if not isinstance(st, dict):
+        st = {"_broken": True} if os.path.exists(sdir(project, "state.json")) else {}
+    tasks, seen, started = [], set(), meta(project).get("started") or []
+
+    def add(tid, stream, rec):
+        status = read_status(project, tid)
+        planned = str(rec.get("state") or "").strip().lower()
+        if finished(planned) or not status:
+            state = planned.split()[0] if planned else "planned"
+        else:
+            state = status["state"]
+        prs = rec.get("pr") or []
+        prs = [prs] if isinstance(prs, str) else list(prs)
+        note, mtime = "", None
+        if status:
+            body = []
+            for line in status["lines"]:
+                if line.startswith("PR:"):
+                    prs += [m.group(0) for m in PR_RE.finditer(line)]
+                else:
+                    body.append(line)
+            key = [line for line in body if line.lower().startswith(("needs", "decision", "question"))]
+            note, mtime = (key or body[-1:] or [""])[0], status["mtime"]
+        pane = live.get(tid) if live else None
+        managed = tid in started
+        if managed and state in LIVE and live is not None and not pane and time.time() - mtime > 90:
+            state = "lost"
+        after = rec.get("after") or []
+        tasks.append({
+            "id": tid, "stream": stream or (pane or {}).get("tab", ""), "state": state,
+            "raw": status["state"] if status else None, "note": note, "mtime": mtime, "pane": bool(pane), "managed": managed,
+            "prs": [u for u in dict.fromkeys(prs) if isinstance(u, str) and PR_RE.search(u)],
+            "goal": str(rec.get("goal") or ""), "linear": str(rec.get("linear") or ""),
+            "name": str(rec.get("name") or (meta(project).get("names") or {}).get(tid) or ""),
+            "after": [after] if isinstance(after, str) else list(after),
+        })
+        seen.add(tid)
+
+    for stream, body in (st.get("streams") or {}).items():
+        for tid, rec in ((body or {}).get("tasks") or {}).items():
+            add(tid, stream, rec if isinstance(rec, dict) else {})
+    try:
+        names = sorted(os.listdir(sdir(project, "tasks")))
+    except OSError:
+        names = []
+    for name in names:
+        if name.endswith(".status") and name[:-7] not in seen:
+            add(name[:-7], "", {})
+    return st, tasks
+
+
+def snapshot(tasks):
+    out = {}
+    for t in tasks:
+        if t["raw"]:
+            stuck = t["managed"] and t["state"] == "starting" and time.time() - t["mtime"] > 180
+            out[t["id"]] = "lost" if t["state"] == "lost" else "stuck" if stuck else t["raw"]
+    return out
+
+
+def ensure_baseline(project):
+    """What exists before the first watch is not an event."""
+    path = sdir(project, ".watch.json")
+    if not os.path.exists(path):
+        write_json(path, {"tasks": snapshot(load_tasks(project)[1]), "prs": {}})
+
+
+def watched_prs(project, st):
+    watch = st.get("watch_prs")
+    if watch is None:
+        watch = read_json(sdir(project, "dashboard.watch.json"), [])
+    out = []
+    for w in watch or []:
+        w = {"url": w} if isinstance(w, str) else w
+        if isinstance(w, dict) and PR_RE.search(str(w.get("url"))):
+            out.append(w)
+    return out
+
+
+def waiting_on_user(project, st):
+    waiting = st.get("waiting_on_user")
+    if waiting is None:
+        try:
+            with open(sdir(project, "dashboard.decisions.txt")) as f:
+                waiting = [line.strip() for line in f if line.strip()]
+        except OSError:
+            waiting = []
+    return [str(w) for w in waiting]
+
+
+def fetch_pr(url, comments=False):
+    fields = "number,state,isDraft,reviewDecision,mergeStateStatus,reviews,statusCheckRollup,mergedAt,author"
+    if comments:
+        fields += ",comments"
+    try:
+        p = subprocess.run([GH, "pr", "view", url, "--json", fields], capture_output=True, text=True, timeout=40, cwd="/")
+        return json.loads(p.stdout) if p.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def login(item):
+    return (item.get("author") or {}).get("login") or "?"
+
+
+def pr_checks(info):
+    failing, running = set(), 0
+    for c in info.get("statusCheckRollup") or []:
+        result = c.get("conclusion") or c.get("state") or ""
+        if result in ("FAILURE", "ERROR", "TIMED_OUT"):
+            failing.add(c.get("name") or c.get("context") or "?")
+        elif (c.get("status") or result) in ("IN_PROGRESS", "QUEUED", "PENDING", "EXPECTED", "WAITING"):
+            running += 1
+    return sorted(failing), running
+
+
+def pr_label(url):
+    m = PR_RE.search(url)
+    return "%s#%s" % (m.group(1).split("/")[1], m.group(2)) if m else url
+
+
+def pr_summary(url, info):
+    label = pr_label(url)
+    if info is None:
+        return "%s %s(no data)%s" % (label, DIM, RESET)
+    if info["state"] == "MERGED":
+        return "%s %smerged %s%s" % (label, GREEN, (info.get("mergedAt") or "")[:16].replace("T", " "), RESET)
+    if info["state"] == "CLOSED":
+        return "%s %sclosed%s" % (label, DIM, RESET)
+    parts = ["draft" if info.get("isDraft") else "open"]
+    approvals = {login(r) for r in info.get("reviews") or [] if r.get("state") == "APPROVED"}
+    decision = info.get("reviewDecision") or ""
+    if decision == "APPROVED":
+        parts.append(GREEN + "approved" + RESET)
+    elif decision == "CHANGES_REQUESTED":
+        parts.append(RED + "changes requested" + RESET)
+    elif approvals:
+        parts.append("%d approval%s" % (len(approvals), "" if len(approvals) == 1 else "s"))
+    else:
+        parts.append(YELLOW + "no approval" + RESET)
+    merge = (info.get("mergeStateStatus") or "").lower()
+    if merge == "dirty":
+        parts.append(RED + "CONFLICT" + RESET)
+    elif merge == "clean":
+        parts.append(GREEN + "mergeable" + RESET)
+    elif merge:
+        parts.append(merge)
+    failing, running = pr_checks(info)
+    if failing:
+        parts.append(RED + "%d failing: %s" % (len(failing), ", ".join(failing[:2])) + RESET)
+    elif running:
+        parts.append("%d checks running" % running)
+    else:
+        parts.append("checks ok")
+    return "%s %s" % (label, " · ".join(parts))
+
+
+def pr_line(info):
+    """One line that changes only when a PR needs the coordinator's attention."""
+    if info["state"] != "OPEN":
+        return info["state"]
+    reviews = info.get("reviews") or []
+    who = sorted({"%s:%s" % (login(r), r.get("state")) for r in reviews})
+    author = login(info)
+    humans = [c for c in info.get("comments") or [] if login(c) != author and not BOT_RE.search(login(c))]
+    failing, running = pr_checks(info)
+    ci = "fail:" + ",".join(failing) if failing else ("pending" if running else "ok")
+    return "OPEN draft=%s decision=%s reviews=%s(%d) comments=%d ci=%s" % (
+        bool(info.get("isDraft")), info.get("reviewDecision") or "none", ",".join(who), len(reviews), len(humans), ci)
+
+
+def clip(text, width):
+    out, seen, i = [], 0, 0
+    while i < len(text):
+        m = ANSI_RE.match(text, i)
+        if m:
+            out.append(m.group())
+            i = m.end()
+            continue
+        if seen >= width - 1 and len(ANSI_RE.sub("", text[i:])) > 1:
+            out.append("…")
+            break
+        out.append(text[i])
+        seen += 1
+        i += 1
+    return "".join(out) + RESET
+
+
+def age(seconds):
+    seconds = int(max(0, seconds))
+    if seconds < 60:
+        return "%ds" % seconds
+    if seconds < 3600:
+        return "%dm" % (seconds // 60)
+    if seconds < 86400:
+        return "%dh%02dm" % (seconds // 3600, seconds % 3600 // 60)
+    return "%dd%02dh" % (seconds // 86400, seconds % 86400 // 3600)
+
+
+def clock(now):
+    utc = time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(now))
+    try:
+        from zoneinfo import ZoneInfo
+        local = datetime.datetime.fromtimestamp(now, ZoneInfo(LOCAL_TZ[0]))
+        return "%s · %s %s" % (utc, local.strftime("%H:%M"), LOCAL_TZ[1])
+    except Exception:
+        return utc
+
+
+def tail(path, count):
+    try:
+        with open(path) as f:
+            return [line.rstrip() for line in f.read().splitlines() if line.strip()][-count:]
+    except OSError:
+        return []
+
+
+def pr_verdict(info):
+    """(rank, color, mark, text): one verdict per PR, lowest rank first."""
+    if info is None:
+        return 5, DIM, "?", "no data"
+    if info["state"] == "MERGED":
+        return 6, GREEN, "✓", "merged"
+    if info["state"] == "CLOSED":
+        return 7, DIM, "✗", "closed"
+    failing, running = pr_checks(info)
+    decision = info.get("reviewDecision") or ""
+    merge = (info.get("mergeStateStatus") or "").lower()
+    if merge == "dirty":
+        return 0, RED, "✗", "conflict" + (", CI failing" if failing else "")
+    if failing:
+        return 0, RED, "✗", "CI failing: " + ", ".join(failing[:2])
+    if decision == "CHANGES_REQUESTED":
+        return 1, RED, "◆", "changes requested"
+    if info.get("isDraft"):
+        return 4, DIM, "○", "draft" + (", CI running" if running else "")
+    if decision == "APPROVED":
+        if running:
+            return 3, GREEN, "●", "approved, CI running"
+        if merge in ("clean", "unstable", "has_hooks"):
+            return 1, GREEN + BOLD, "◆", "approved, ready to merge"
+        return 3, GREEN, "●", "approved, " + (merge or "?")
+    if running:
+        return 3, CYAN, "●", "CI running"
+    return 2, YELLOW, "●", "awaiting review"
+
+
+def mentions(line, url):
+    m = PR_RE.search(url)
+    return bool(m) and (url in line or re.search(r"#%s\b" % m.group(2), line) is not None)
+
+
+def named_in(task, waiting):
+    text = " ".join(waiting)
+    return task["id"] in text or any(mentions(w, u) for w in waiting for u in task["prs"])
+
+
+def stale_waiting(waiting, pr_states):
+    """{index: reason} for waiting lines that name a PR which has since merged or closed."""
+    out = {}
+    for i, line in enumerate(waiting):
+        for url, state in pr_states.items():
+            if state in ("MERGED", "CLOSED") and mentions(line, url):
+                out[i] = "%s %s" % (pr_label(url), state.lower())
+                break
+    return out
+
+
+def build(project, st, tasks, prs, pr_time, detail, moved=None):
+    now, moved = time.time(), moved or {}
+    hidden = ("cleaned", "cancel", "parked")
+    fresh = lambda key: now - moved.get(key, 0) < 900
+    new = lambda key: CYAN + " ←" + RESET if fresh(key) else ""
+    owner = {}
+    for t in tasks:
+        if not t["state"].startswith(hidden):
+            for url in t["prs"]:
+                owner[url] = t["id"]
+    urls = list(dict.fromkeys(list(owner) + [w["url"] for w in watched_prs(project, st)]))
+
+    working = [t for t in tasks if t["state"] in LIVE]
+    alarms = [t for t in tasks if t["state"] in ("blocked", "needs_input", "failed", "lost")]
+    planned = [t for t in tasks if t["state"] == "planned"]
+    done = sum(1 for t in tasks if finished(t["state"]))
+    summary = []
+    phase = str(st.get("phase") or "").lower()
+    if phase:
+        summary.append((YELLOW if phase == "planning" else CYAN if phase == "executing" else GREEN) + BOLD + phase.upper() + RESET + DIM)
+    if working:
+        summary.append("%s%d working%s" % (CYAN, len(working), RESET + DIM))
+    if alarms:
+        summary.append("%s%d need attention%s" % (YELLOW, len(alarms), RESET + DIM))
+    summary.append("%d/%d done" % (done, len(tasks)))
+    if st.get("linear_sync"):
+        summary.append("Linear sync")
+    try:
+        plan_age = "plan saved %s ago" % age(now - os.path.getmtime(sdir(project, "state.json")))
+    except OSError:
+        plan_age = ""
+    read = "PRs %s ago" % age(now - pr_time) if pr_time else "reading PRs"
+    out = [BOLD + title_of(project).upper() + RESET + "  " + DIM + clock(now) + RESET,
+           DIM + " · ".join(summary) + RESET,
+           DIM + " · ".join(p for p in (plan_age, read) if p) + RESET]
+    if st.get("_broken"):
+        out.append(RED + "state.json is not valid JSON: the plan is not shown" + RESET)
+
+    waiting = waiting_on_user(project, st)
+    stale = stale_waiting(waiting, {u: (i or {}).get("state") for u, i in prs.items()})
+    needs = []
+    for i, w in enumerate(waiting):
+        head = w.split(" | ")[0]
+        if i in stale:
+            needs.append(DIM + head + RESET + YELLOW + "  (stale? %s)" % stale[i] + RESET)
+        else:
+            needs.append(head)
+    for t in alarms:
+        if not named_in(t, waiting):
+            color, mark, name = STYLE.get(t["state"], ("", "●", t["state"]))
+            needs.append("%s%s %s%s %s%s" % (color, name, t["id"], RESET, DIM + t["note"] + RESET if t["note"] else "", new(t["id"])))
+    for url in urls:
+        rank, color, mark, text = pr_verdict(prs.get(url))
+        if rank == 1 and not any(mentions(w, url) for w in waiting):
+            needs.append("%s%s%s %s%s" % (color, text, RESET, pr_label(url), new(url)))
+    if needs:
+        out += ["", YELLOW + BOLD + "NEEDS YOU (%d)" % len(needs) + RESET]
+        out += [" %d. %s" % (i, w) for i, w in enumerate(needs, 1)]
+
+    width = min(30, max([len(t["name"] or t["id"]) for t in tasks] or [0]))
+    if working:
+        out += ["", BOLD + "WORKING" + RESET]
+        for t in working:
+            since = age(now - t["mtime"]) if t["mtime"] else ""
+            note = DIM + t["note"] + RESET if detail and t["note"] else ""
+            out.append(" %s●%s %-*s %s%-5s%s %s%s" % (CYAN, RESET, width, t["name"] or t["id"], DIM, since, RESET, note, new(t["id"])))
+
+    rows = []
+    for url in urls:
+        info = prs.get(url)
+        rank, color, mark, text = pr_verdict(info)
+        merged_at = (info or {}).get("mergedAt") or ""
+        if rank == 7 or (rank == 6 and not fresh(url) and not merged_at[:10] == time.strftime("%Y-%m-%d", time.gmtime(now))):
+            continue
+        rows.append((rank, url, color, mark, text))
+    if rows:
+        out += ["", BOLD + "PRS" + RESET]
+        lw = max(len(pr_label(r[1])) for r in rows)
+        for rank, url, color, mark, text in sorted(rows, key=lambda r: r[0]):
+            task = DIM + owner.get(url, "watched") + RESET if detail == 2 else ""
+            out.append(" %s%s%s %-*s %s%s%s  %s%s" % (color, mark, RESET, lw, pr_label(url), color, text, RESET, task, new(url)))
+
+    ids = {t["id"]: t for t in tasks}
+    ready = [t for t in planned if all(finished(ids[a]["state"]) for a in t["after"] if a in ids)]
+    if planned and detail:
+        out += ["", BOLD + "NEXT" + RESET + DIM + "  %d ready of %d planned" % (len(ready), len(planned)) + RESET]
+        for t in ready[:3]:
+            out.append(" %s○%s %-*s %s%s%s" % (DIM, RESET, width, t["id"], DIM, t["goal"], RESET))
+
+    if detail == 2:
+        open_streams = []
+        for stream in dict.fromkeys(t["stream"] for t in tasks):
+            mine = [t for t in tasks if t["stream"] == stream and not t["state"].startswith(hidden)]
+            finished_count = sum(1 for t in mine if finished(t["state"]))
+            if mine and finished_count < len(mine):
+                open_streams.append("%s %d/%d" % (stream or "-", finished_count, len(mine)))
+        if open_streams:
+            out += ["", DIM + "streams: " + " · ".join(open_streams) + RESET]
+
+    events = tail(sdir(project, "events.log"), (0, 2, 3)[detail])
+    if events:
+        out += ["", BOLD + "RECENT" + RESET] + [" " + DIM + e + RESET for e in events]
+    return out
+
+
+def render(project, st, tasks, prs, pr_time, fit, moved=None):
+    if not fit:
+        return "\n".join(build(project, st, tasks, prs, pr_time, 2, moved))
+    size = shutil.get_terminal_size((100, 40))
+    for detail in (2, 1, 0):
+        lines = build(project, st, tasks, prs, pr_time, detail, moved)
+        if len(lines) <= size.lines - 1:
+            break
+    if len(lines) > size.lines - 1:
+        hidden = len(lines) - (size.lines - 2)
+        lines = lines[: size.lines - 2] + [DIM + "… %d more lines, enlarge the pane" % hidden + RESET]
+    return "\n".join(clip(line, size.columns) for line in lines)
+
+
+def pr_urls(project, st, tasks):
+    urls = [u for t in tasks if not t["state"].startswith(("cleaned", "cancel", "parked")) for u in t["prs"]]
+    return list(dict.fromkeys(urls + [w["url"] for w in watched_prs(project, st)]))
+
+
+def refresh_prs(urls, prs, stamp):
+    todo = [u for u in urls if (prs.get(u) or {}).get("state") not in ("MERGED", "CLOSED")]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for url, info in zip(todo, pool.map(fetch_pr, todo)):
+            if info is not None or url not in prs:
+                prs[url] = info
+    stamp[0] = time.time()
+
+
+def file_sig(project):
+    """Changes whenever the coordinator or a worker writes anything the dashboard shows."""
+    sig = []
+    for name in ("state.json", "events.log", "dashboard.decisions.txt", "dashboard.watch.json", "tasks"):
+        try:
+            sig.append(os.stat(sdir(project, name)).st_mtime_ns)
+        except OSError:
+            sig.append(0)
+    try:
+        with os.scandir(sdir(project, "tasks")) as it:
+            sig += sorted(e.stat().st_mtime_ns for e in it if e.name.endswith(".status"))
+    except OSError:
+        pass
+    return tuple(sig)
+
+
+def track_moves(tasks, prs, seen, moved, now):
+    current = {t["id"]: t["state"] for t in tasks}
+    current.update({u: pr_verdict(i)[3] for u, i in prs.items()})
+    for key, value in current.items():
+        if key in seen and seen[key] != value:
+            moved[key] = now
+        seen[key] = value
+
+
+def cmd_dash(a):
+    project = a.project
+    if not os.path.isdir(sdir(project)):
+        sys.exit("no project state at " + sdir(project))
+    prs, stamp, fetching = {}, [0], None
+    if a.once:
+        st, tasks = load_tasks(project, live_workers(project))
+        refresh_prs(pr_urls(project, st, tasks), prs, stamp)
+        print(render(project, st, tasks, prs, stamp[0], sys.stdout.isatty()))
+        return
+    loaded, live, live_time = os.path.getmtime(SELF), None, 0
+    sig, plan_sig, urls, drawn, frame = None, None, None, 0, ""
+    seen, moved = {}, {}
+    sys.stdout.write("\033[?1049h\033[?25l")
+    try:
+        while True:
+            try:
+                if os.path.getmtime(SELF) != loaded:
+                    os.execv(SELF, [SELF] + sys.argv[1:])
+            except OSError:
+                pass
+            try:
+                now = time.time()
+                new_sig = file_sig(project)
+                busy = fetching is not None and fetching.is_alive()
+                if new_sig != sig or now - drawn >= TICK or (not busy and stamp[0] > drawn):
+                    if now - live_time >= LIVE_TTL or new_sig != sig:
+                        live, live_time = live_workers(project), now
+                    st, tasks = load_tasks(project, live)
+                    want = pr_urls(project, st, tasks)
+                    plan_changed = plan_sig is not None and new_sig[0] != plan_sig
+                    due = now - stamp[0] > PR_TTL or want != urls or (plan_changed and now - stamp[0] > PR_MIN)
+                    if not busy and due:
+                        fetching = threading.Thread(target=refresh_prs, args=(want, prs, stamp), daemon=True)
+                        fetching.start()
+                        urls, plan_sig = want, new_sig[0]
+                    if plan_sig is None:
+                        plan_sig = new_sig[0]
+                    track_moves(tasks, prs, seen, moved, now)
+                    sig, drawn = new_sig, now
+                    out = render(project, st, tasks, prs, stamp[0], True, moved)
+                    if out != frame:
+                        frame = out
+                        sys.stdout.write("\033[H\033[J" + frame)
+                        sys.stdout.flush()
+            except Exception as e:
+                frame = "dashboard error, retrying: %r" % (e,)
+                sys.stdout.write("\033[H\033[J" + frame)
+                sys.stdout.flush()
+            time.sleep(POLL)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        sys.stdout.write("\033[?25h\033[?1049l")
+
+
+def cmd_init(a):
+    project = a.project
+    os.makedirs(sdir(project, "tasks"), exist_ok=True)
+    ensure_baseline(project)
+    live = sessions()
+    if live is None:
+        sys.exit("cannot reach the Rex server")
+    dash = [SELF, "dash", project]
+    sid = session_of(project, "coordinator", live)
+    if sid:
+        wins = windows(sid) or []
+        blocks = [b for w in wins for b in w["blocks"]]
+        anchor = meta(project).get("coordinator_block")
+        if blocks and anchor not in [b["id"] for b in blocks]:
+            anchor = blocks[0]["id"]
+            save_meta(project, coordinator_block=anchor)
+        if blocks and not any(b["label"] == "Dashboard" for b in blocks):
+            made = rex_json("split", "-s", sid, "-b", anchor, "--split=right", "--ratio", "40", "--label", "Dashboard",
+                            "--focus=false", "--keep-open", "--json", "--", *dash)
+            save_meta(project, dashboard_block=made["block_ids"][0])
+        print(json.dumps({"session_id": sid, "coordinator_block": anchor, "existing": True}))
+        return
+    if not a.goal:
+        sys.exit("no session for %s: pass --goal to create it" % project)
+    repo = a.repo if a.repo and a.repo != "none" else None
+    if repo and not os.path.isdir(repo):
+        sys.exit("no such repo: " + repo)
+    title = a.title or project
+    name = "coordinator - " + title
+    command = a.command or [
+        "claude", "--agent", "rex-coordinator", "-n", name,
+        "PROJECT=%s TITLE=%s REPO=%s BASE=%s. Goal: %s" % (project, json.dumps(title), repo or "none", a.base, a.goal)]
+    made = rex_json("new", title, "--window", name, "-c", repo or sdir(project), "--keep-open", "--json", "--", *command)
+    sid, block = made["session_id"], made["initial_windows"][0]["block_ids"][0]
+    rex("block", "rename", "-s", sid, block, name, check=False)
+    save_meta(project, title=title, coordinator_session=sid, coordinator_block=block)
+    split = rex_json("split", "-s", sid, "-b", block, "--split=right", "--ratio", "40", "--label", "Dashboard",
+                     "--focus=false", "--keep-open", "--json", "--", *dash)
+    save_meta(project, dashboard_block=split["block_ids"][0])
+    if not os.path.exists(sdir(project, "state.json")):
+        write_json(sdir(project, "state.json"), {
+            "project": project, "phase": "planning", "linear_sync": False, "goal": a.goal,
+            "repo": repo or "none", "base": a.base, "waiting_on_user": [], "watch_prs": [], "streams": {}})
+    print(json.dumps({"session_id": sid, "coordinator_block": block, "existing": False}))
+
+
+def short_name(text, limit=40):
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def cmd_start(a):
+    project, task, stream = a.project, a.task, a.stream
+    brief, cwd = tfile(project, task, ".brief.md"), os.path.abspath(a.cwd)
+    if not os.path.exists(brief):
+        sys.exit("no brief at " + brief)
+    if os.path.exists(tfile(project, task, ".report.md")):
+        sys.exit("task %s already has a report: give follow-up work a new task id" % task)
+    if not os.path.isdir(cwd):
+        sys.exit("no such directory: " + cwd)
+    plan = read_json(sdir(project, "state.json"), {})
+    if isinstance(plan, dict) and str(plan.get("phase") or "").lower() == "planning":
+        sys.exit("%s is still in planning: workers start once the user starts execution "
+                 "and state.json says \"phase\": \"executing\"" % project)
+    live = sessions()
+    if live is None:
+        sys.exit("cannot reach the Rex server")
+    sid = session_of(project, "coordinator", live)
+    if not sid:
+        sys.exit("no session for %s: run `rex-proj init %s` first" % (project, project))
+    if task in (live_workers(project) or {}):
+        sys.exit("task %s already has a live worker" % task)
+    name = short_name(a.name)
+    agent = a.command or ["claude", "--agent", "rex-worker", "-n", "%s: %s" % (title_of(project), name),
+                          "Read your brief at %s and follow it." % brief]
+    command = [SELF, "worker", project, task, "--"] + agent
+    ensure_baseline(project)
+    write_text(tfile(project, task, ".status"), "STATE: starting\n")
+    m = meta(project)
+    save_meta(project, started=sorted(set(m.get("started") or []) | {task}),
+              names=dict(m.get("names") or {}, **{task: name}))
+    wins = windows(sid) or []
+    tabs = [w for w in wins if w["label"] == stream or re.fullmatch(re.escape(stream) + r" \d+", w["label"])]
+    room = [w for w in tabs if w["blocks"] and len(w["blocks"]) < MAX_PANES]
+    if room:
+        anchor = max(room[0]["blocks"], key=lambda b: b["rect"][2] * b["rect"][3])
+        side = "right" if anchor["rect"][2] >= anchor["rect"][3] else "below"
+        made = rex_json("split", "-s", sid, "-b", anchor["id"], "--split=" + side, "--label", name, "-c", cwd,
+                        "--focus=false", "--json", "--", *command)
+        block = made["block_ids"][0]
+    else:
+        used = {w["label"] for w in wins}
+        label, number = stream, 2
+        while label in used:
+            label, number = "%s %d" % (stream, number), number + 1
+        made = rex_json("window", "new", "-s", sid, label, "-c", cwd, "--focus=false", "--json", "--", *command)
+        block = made["block_ids"][0]
+    rex("block", "rename", "-s", sid, block, name, check=False)
+    save_meta(project, panes=dict(meta(project).get("panes") or {}, **{task: block}))
+    print(json.dumps({"task": task, "name": name, "session_id": sid, "block_id": block}))
+
+
+def stop(child):
+    child.terminate()
+    try:
+        child.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        child.kill()
+
+
+def cmd_worker(a):
+    """Runs in the worker pane: ends the agent once its final status and report are written."""
+    project, task = a.project, a.task
+    report = tfile(project, task, ".report.md")
+
+    def final():
+        status = read_status(project, task)
+        return bool(status) and status["state"] in TERMINAL
+
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        child = subprocess.Popen(a.command, preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+    except OSError as e:
+        child, reason = None, "could not start %s: %s" % (a.command[0], e)
+    since = None
+    while child:
+        try:
+            code = child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            since = (since or time.time()) if final() else None
+            waited = time.time() - since if since else 0
+            if waited >= (20 if os.path.exists(report) else 120):
+                stop(child)
+                return
+            continue
+        if final():
+            return
+        reason = "worker exited with code %s before writing a final status" % code
+        break
+    write_text(tfile(project, task, ".status"), "STATE: failed\n%s\n" % reason)
+    print("\n%s. Pane kept for inspection; `rex-proj kill %s %s` closes it." % (reason, project, task))
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    while True:
+        signal.pause()
+
+
+def mark_killed(project, tasks):
+    """A worker killed on purpose is neither lost nor an event for the watch."""
+    path = sdir(project, ".watch.json")
+    base = read_json(path, {"tasks": {}, "prs": {}})
+    for task in tasks:
+        status = read_status(project, task)
+        if status and status["state"] in LIVE:
+            write_text(tfile(project, task, ".status"), "STATE: killed\nKilled by the coordinator.\n")
+            base.setdefault("tasks", {})[task] = "killed"
+    write_json(path, base)
+
+
+def cmd_kill(a):
+    project = a.project
+    if not a.all and not a.task:
+        sys.exit("give a task, or --all")
+    panes = live_workers(project)
+    if panes is None:
+        sys.exit("cannot reach the Rex server")
+    chosen = list(panes) if a.all else [a.task]
+    for task in chosen:
+        if task in panes:
+            rex("block", "close", "-s", panes[task]["session"], panes[task]["block"], check=False)
+    live_workers(project, reap=True)
+    mark_killed(project, [t["id"] for t in load_tasks(project)[1]] if a.all else chosen)
+    if a.all:
+        print("killed %d worker(s)" % len(panes))
+    else:
+        print("killed the worker of " + a.task if a.task in panes else "no live worker for " + a.task)
+
+
+def cmd_rename(a):
+    """Names both sessions and the coordinator's tab and pane after the project."""
+    project, title = a.project, a.title.strip()
+    live = sessions()
+    if live is None:
+        sys.exit("cannot reach the Rex server")
+    coordinator, workers = session_of(project, "coordinator", live), session_of(project, "workers", live)
+    save_meta(project, title=title)
+    if coordinator:
+        block, name = meta(project).get("coordinator_block"), "coordinator - " + title
+        rex("session", "rename", coordinator, title)
+        for w in windows(coordinator) or []:
+            if block in [b["id"] for b in w["blocks"]]:
+                rex("window", "rename", "-s", coordinator, w["id"], name, check=False)
+                rex("block", "rename", "-s", coordinator, block, name, check=False)
+    if workers:
+        rex("session", "rename", workers, title + " workers")
+    print("renamed to %s%s" % (title, "" if coordinator else " (no coordinator session found, title saved)"))
+
+
+def cmd_peek(a):
+    pane = (live_workers(a.project) or {}).get(a.task)
+    if not pane:
+        sys.exit("no live worker for " + a.task)
+    print("\n".join((rex("capture", "-s", pane["session"], "-b", pane["block"], "--trim") or "").splitlines()[-a.lines:]))
+
+
+def cmd_end(a):
+    project = a.project
+    live = sessions()
+    if live is None:
+        sys.exit("cannot reach the Rex server")
+    for role in ("workers", "coordinator"):
+        sid = session_of(project, role, live)
+        if sid:
+            rex("kill", sid, check=False)
+            print("killed the %s session" % role)
+
+
+def cmd_ls(a):
+    st, tasks = load_tasks(a.project, live_workers(a.project, reap=True))
+    if a.json:
+        print(json.dumps(tasks, indent=1))
+        return
+    now = time.time()
+    for t in tasks:
+        print("\t".join([t["stream"] or "-", t["id"], t["state"], age(now - t["mtime"]) if t["mtime"] else "-",
+                         "pane" if t["pane"] else "-", " ".join(t["prs"]) or "-"]))
+
+
+def cmd_check(a):
+    """Lists what makes the dashboard disagree with reality; exits 1 when there is any."""
+    project = a.project
+    st, tasks = load_tasks(project, live_workers(project))
+    prs, stamp = {}, [0]
+    refresh_prs(pr_urls(project, st, tasks), prs, stamp)
+    problems = []
+    if st.get("_broken"):
+        problems.append("state.json is not valid JSON")
+    waiting = waiting_on_user(project, st)
+    named = " ".join(waiting)
+    for i, reason in stale_waiting(waiting, {u: (v or {}).get("state") for u, v in prs.items()}).items():
+        problems.append("waiting_on_user line %d names %s: %s" % (i + 1, reason, waiting[i]))
+    plan = {tid: str((rec or {}).get("state") or "") for body in (st.get("streams") or {}).values()
+            for tid, rec in ((body or {}).get("tasks") or {}).items()}
+    for t in tasks:
+        if t["raw"] in TERMINAL and plan.get(t["id"], "").startswith("running"):
+            problems.append("task %s: worker says %s, state.json still says running" % (t["id"], t["raw"]))
+        if t["state"] in ("blocked", "needs_input") and not named_in(t, waiting):
+            problems.append("task %s is %s but no waiting_on_user line names it or its PR" % (t["id"], t["state"]))
+    for url, info in prs.items():
+        if pr_verdict(info)[0] == 1 and not any(mentions(w, url) for w in waiting):
+            problems.append("%s is %s but no waiting_on_user line names it" % (pr_label(url), pr_verdict(info)[3]))
+    print("\n".join(problems) or "dashboard agrees with state, workers and PRs")
+    sys.exit(1 if problems else 0)
+
+
+def cmd_watch(a):
+    """Blocks until a task ends, a worker pane is lost, a PR changes or a waiting line goes stale; reports each once."""
+    project = a.project
+    path = sdir(project, ".watch.json")
+    ensure_baseline(project)
+    base = read_json(path, {})
+    base = {"tasks": base.get("tasks") or {}, "prs": base.get("prs") or {}, "stale": base.get("stale") or []}
+    start, last_pr = time.time(), 0
+    while True:
+        st, tasks = load_tasks(project, live_workers(project, reap=True))
+        now_tasks = snapshot(tasks)
+        events = []
+        for tid, state in now_tasks.items():
+            old = base["tasks"].get(tid)
+            if state == old or state in LIVE:
+                continue
+            if state == "lost":
+                events.append("LOST %s: status says working but it has no worker pane" % tid)
+                continue
+            if state == "stuck":
+                events.append("STUCK %s: still starting after 3 minutes, its pane may be waiting at a prompt" % tid)
+                continue
+            lines = ["TASK %s %s -> %s" % (tid, old or "new", state)]
+            if os.path.exists(tfile(project, tid, ".report.md")):
+                lines.append("  report: " + tfile(project, tid, ".report.md"))
+            else:
+                lines.append("  no report file")
+            lines += ["  " + line[:400] for line in tail(tfile(project, tid, ".status"), 12)]
+            events.append("\n".join(lines))
+        now_prs = dict(base["prs"])
+        if time.time() - last_pr >= a.pr_interval:
+            busy = {u for t in tasks if t["state"] in LIVE for u in t["prs"]}
+            urls = [u for u in pr_urls(project, st, tasks) if u not in busy and base["prs"].get(u) not in ("MERGED", "CLOSED")]
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                for url, info in zip(urls, pool.map(lambda u: fetch_pr(u, comments=True), urls)):
+                    if info is None:
+                        continue
+                    now_prs[url] = pr_line(info)
+                    old = base["prs"].get(url)
+                    if old and old != now_prs[url]:
+                        events.append("PR %s\n  was: %s\n  now: %s" % (url, old, now_prs[url]))
+            last_pr = time.time()
+        waiting = waiting_on_user(project, st)
+        stale = stale_waiting(waiting, {u: (v or "").split(" ")[0] for u, v in now_prs.items()})
+        for i, reason in stale.items():
+            if waiting[i] not in base["stale"]:
+                events.append("STALE waiting_on_user line %d names %s: update or remove it\n  %s" % (i + 1, reason, waiting[i]))
+        base = {"tasks": now_tasks, "prs": now_prs, "stale": [waiting[i] for i in stale]}
+        write_json(path, base)
+        if events:
+            print("\n".join(events))
+            return
+        if time.time() - start >= a.max:
+            print("HEARTBEAT: no change in %ds" % a.max)
+            return
+        time.sleep(a.interval)
+
+
+def main():
+    argv = sys.argv[1:]
+    command = []
+    if "--" in argv:
+        cut = argv.index("--")
+        argv, command = argv[:cut], argv[cut + 1:]
+    parser = argparse.ArgumentParser(prog="rex-proj", description=__doc__)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    def add(name, func, text):
+        p = sub.add_parser(name, help=text)
+        p.set_defaults(func=func)
+        p.add_argument("project")
+        return p
+
+    p = add("init", cmd_init, "create the coordinator session: agent on the left, dashboard on the right")
+    p.add_argument("--repo", default="none")
+    p.add_argument("--base", default="default")
+    p.add_argument("--goal")
+    p.add_argument("--title", help="the project's short name (Linear project or Notion doc): the session's label")
+    p = add("rename", cmd_rename, "rename the sessions and the coordinator after the project")
+    p.add_argument("title")
+    p = add("dash", cmd_dash, "live dashboard")
+    p.add_argument("--once", action="store_true")
+    p = add("start", cmd_start, "start a disposable worker for a task that has a brief")
+    p.add_argument("task")
+    p.add_argument("--stream", required=True, help="the stream's tab in the project session, a short human name")
+    p.add_argument("--name", required=True, help="what the worker does, a few words: pane label and Claude session name")
+    p.add_argument("--cwd", required=True, help="the task's worktree")
+    p = add("kill", cmd_kill, "close a worker pane, or every worker pane with --all")
+    p.add_argument("task", nargs="?")
+    p.add_argument("--all", action="store_true")
+    p = add("peek", cmd_peek, "print the end of a worker's pane")
+    p.add_argument("task")
+    p.add_argument("--lines", type=int, default=40)
+    p = add("ls", cmd_ls, "list tasks: stream, task, state, age, pane, PRs")
+    p.add_argument("--json", action="store_true")
+    p = add("watch", cmd_watch, "block until a task ends, a worker is lost, a PR changes or a waiting line goes stale")
+    p.add_argument("--interval", type=int, default=20)
+    p.add_argument("--pr-interval", type=int, default=150)
+    p.add_argument("--max", type=int, default=1800)
+    add("check", cmd_check, "list what makes the dashboard disagree with workers and PRs; exit 1 if any")
+    add("end", cmd_end, "kill the project's session (and a legacy workers session)")
+    p = add("worker", cmd_worker, "internal: supervises the agent inside a worker pane")
+    p.add_argument("task")
+
+    a = parser.parse_args(argv)
+    a.command = command
+    if a.cmd == "worker" and not command:
+        parser.error("worker needs a command after --")
+    a.func(a)
+
+
+if __name__ == "__main__":
+    main()
