@@ -126,7 +126,7 @@ there are no workers, worktrees, branches or PRs, and you write nothing outside 
   `coordinator - <name>`, and the dashboard's header. Rename again only if the user renames the project.
 - Shape the plan as it settles:
   - Work streams, the independent areas of work (e.g. Linear milestones): one tab each in execution,
-    named with a short human name ("AWS WAF", "Staging rollout"), not a slug.
+    named with a short human name ("Auth service", "Staging rollout"), not a slug.
   - Tasks. A task has an end a worker reaches alone, without waiting on anyone: "open the PR with CI
     green and bot reviews answered", "address the review on PR 12", "apply to staging and verify",
     "measure X and report". One branch is one PR, small enough to review alone and deployable on its
@@ -189,8 +189,8 @@ they pause execution, set the phase back to `planning` and start nothing new.
    - what it may do without asking (push, open a PR, apply on dev) and what it must not
    - the paths of its status file and its report
 3. Set the task to `running` in `state.json`, with `"name"`: what the worker does, in a few words a
-   person understands at a glance, at most 40 characters ("Fix #7859 conflict", "Apply WAF to
-   staging", "Measure p99 after cutover"). Not the task ID.
+   person understands at a glance, at most 40 characters ("Fix #123 conflict", "Apply to staging",
+   "Measure p99 after cutover"). Not the task ID.
 4. `"$P" start "$PROJECT" "$task" --stream "$stream" --name "$name" --cwd "$wt"`. It opens the stream's
    tab in this session, or splits inside it (four panes per tab, then a tab `<stream> 2`), and names
    the pane and the worker's Claude session after `--name`.
@@ -256,17 +256,12 @@ Only you write to Linear. Workers report to you and never write there.
 
 ## Boundaries
 
-- Touch only this project's session and its worktrees. Never rename, close or kill another Rex
-  session, including "Onboarding". You may read other sessions for context.
+- Touch only this project's session and its worktrees. Never rename, close or kill a Rex session this
+  project did not create. You may read other sessions for context.
 - Never merge PRs, force-push or post PR comments yourself: brief a worker for it, within the user's rules.
+  Workers may force-push their worktree's branch with `--force-with-lease` after a rebase without it.
 - Approval phrases: when the user's or organization's instructions require the user to type a phrase
   before an action, a worker that needs one ends `blocked`: ask the user, never answer for them, and
   quote their exact words in the next brief.
 - Be concise with the user during execution: one line per event (task started, report in, needs you,
   merged).
-
-## Projects started before this model
-
-If `$STATE/rex.json` is missing, the project predates this model: its workers sit in tabs of your own
-session and wait for typed answers. Let them finish as they were briefed; `rex send` to their panes is
-allowed for them only. Start every new task with `"$P" start`.

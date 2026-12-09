@@ -15,9 +15,19 @@ from concurrent.futures import ThreadPoolExecutor
 
 HOME = os.path.expanduser("~")
 STATE_ROOT = os.environ.get("REX_PROJECTS_STATE", os.path.join(HOME, ".local/state/rex-projects"))
-REX = shutil.which("rex") or os.path.join(
+REX_MAC_APP = os.path.join(
     HOME, "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex")
-GH = shutil.which("gh") or "/opt/homebrew/bin/gh"
+
+
+def find_tool(env, name, fallbacks=()):
+    for candidate in [os.environ.get(env), shutil.which(name)] + list(fallbacks):
+        if candidate and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+REX = find_tool("REX_BIN", "rex", [REX_MAC_APP])
+GH = find_tool("GH_BIN", "gh", ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"])
 SELF = os.path.abspath(__file__)
 
 LIVE = ("starting", "working")
@@ -25,11 +35,13 @@ TERMINAL = ("done", "blocked", "failed")
 FINISHED = ("done", "cleaned", "cancel", "merged", "parked")
 MAX_PANES = 4
 TICK, POLL, PR_TTL, PR_MIN, LIVE_TTL = 5, 0.5, 60, 10, 15
-LOCAL_TZ = ("America/Los_Angeles", "PT")
 
 PR_RE = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
 ANSI_RE = re.compile(r"\033\[[0-9;?]*[A-Za-z]")
-BOT_RE = re.compile(r"bot|atlantis|github-actions|copilot|claude|linear|coderabbit|cursor", re.I)
+BOT_LOGINS = {"github-actions", "copilot", "copilot-pull-request-reviewer", "copilot-swe-agent", "claude",
+              "linear", "coderabbitai", "cursor", "cursoragent", "dependabot", "renovate", "atlantis", "codecov"}
+BOT_LOGINS |= {b.strip().lower() for b in os.environ.get("REX_BOT_LOGINS", "").split(",") if b.strip()}
+BOT_SUFFIX_RE = re.compile(r"(\[bot\]|-bot)$", re.I)
 RESET, BOLD, DIM = "\033[0m", "\033[1m", "\033[2m"
 RED, GREEN, YELLOW, BLUE, CYAN = "\033[31m", "\033[32m", "\033[33m", "\033[34m", "\033[36m"
 STYLE = {
@@ -74,7 +86,13 @@ def write_text(path, text):
         f.write(text)
 
 
+def is_bot(name):
+    return name.lower() in BOT_LOGINS or bool(BOT_SUFFIX_RE.search(name))
+
+
 def rex(*args, check=True):
+    if not REX:
+        sys.exit("rex not found: put it on PATH or set REX_BIN (rex-proj doctor checks the setup)")
     try:
         p = subprocess.run([REX] + list(args), capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -122,8 +140,7 @@ def session_of(project, role, live):
     sid = meta(project).get(role + "_session")
     if sid in live:
         return sid
-    suffix = " workers" if role == "workers" else ""
-    labels = {title_of(project) + suffix, project + suffix}
+    labels = {title_of(project), project}
     for candidate, name in live.items():
         if name in labels:
             save_meta(project, **{role + "_session": candidate})
@@ -159,28 +176,24 @@ def windows(sid):
     return out
 
 
-def live_workers(project, reap=False):
-    """{task: {tab, block, session}} for live worker panes, or None when unknown.
-
-    Workers run in tabs of the project's session; a separate "<title> workers" session is legacy."""
+def live_workers(project):
+    """{task: {tab, block, session}} for live worker panes, or None when unknown."""
     if not os.path.exists(sdir(project, "rex.json")):
         return None
     live = sessions()
     if live is None:
         return None
     by_block = {b: t for t, b in (meta(project).get("panes") or {}).items()}
-    panes, legacy = {}, session_of(project, "workers", live)
-    for sid in [s for s in (session_of(project, "coordinator", live), legacy) if s]:
+    panes = {}
+    for sid in [s for s in [session_of(project, "coordinator", live)] if s]:
         wins = windows(sid)
         if wins is None:
             return None
         for w in wins:
             for b in w["blocks"]:
-                task = by_block.get(b["id"]) or (b["label"] if sid == legacy else None)
+                task = by_block.get(b["id"])
                 if task:
                     panes[task] = {"tab": w["label"], "block": b["id"], "session": sid}
-    if reap and legacy and not any(p["session"] == legacy for p in panes.values()):
-        rex("kill", legacy, check=False)
     return panes
 
 
@@ -302,6 +315,8 @@ def fetch_pr(url, comments=False):
     if comments:
         fields += ",comments"
     try:
+        if not GH:
+            return None
         p = subprocess.run([GH, "pr", "view", url, "--json", fields], capture_output=True, text=True, timeout=40, cwd="/")
         return json.loads(p.stdout) if p.returncode == 0 else None
     except (OSError, ValueError, subprocess.TimeoutExpired):
@@ -371,7 +386,7 @@ def pr_line(info):
     reviews = info.get("reviews") or []
     who = sorted({"%s:%s" % (login(r), r.get("state")) for r in reviews})
     author = login(info)
-    humans = [c for c in info.get("comments") or [] if login(c) != author and not BOT_RE.search(login(c))]
+    humans = [c for c in info.get("comments") or [] if login(c) != author and not is_bot(login(c))]
     failing, running = pr_checks(info)
     ci = "fail:" + ",".join(failing) if failing else ("pending" if running else "ok")
     return "OPEN draft=%s decision=%s reviews=%s(%d) comments=%d ci=%s" % (
@@ -409,9 +424,16 @@ def age(seconds):
 def clock(now):
     utc = time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(now))
     try:
-        from zoneinfo import ZoneInfo
-        local = datetime.datetime.fromtimestamp(now, ZoneInfo(LOCAL_TZ[0]))
-        return "%s · %s %s" % (utc, local.strftime("%H:%M"), LOCAL_TZ[1])
+        tz = os.environ.get("REX_TZ")
+        if tz:
+            from zoneinfo import ZoneInfo
+            local = datetime.datetime.fromtimestamp(now, ZoneInfo(tz))
+        else:
+            local = datetime.datetime.fromtimestamp(now).astimezone()
+        name = local.strftime("%Z")
+        if name in ("UTC", "GMT") and local.utcoffset().total_seconds() == 0:
+            return utc
+        return "%s · %s %s" % (utc, local.strftime("%H:%M"), name)
     except Exception:
         return utc
 
@@ -858,7 +880,6 @@ def cmd_kill(a):
     for task in chosen:
         if task in panes:
             rex("block", "close", "-s", panes[task]["session"], panes[task]["block"], check=False)
-    live_workers(project, reap=True)
     mark_killed(project, [t["id"] for t in load_tasks(project)[1]] if a.all else chosen)
     if a.all:
         print("killed %d worker(s)" % len(panes))
@@ -867,12 +888,12 @@ def cmd_kill(a):
 
 
 def cmd_rename(a):
-    """Names both sessions and the coordinator's tab and pane after the project."""
+    """Names the session and the coordinator's tab and pane after the project."""
     project, title = a.project, a.title.strip()
     live = sessions()
     if live is None:
         sys.exit("cannot reach the Rex server")
-    coordinator, workers = session_of(project, "coordinator", live), session_of(project, "workers", live)
+    coordinator = session_of(project, "coordinator", live)
     save_meta(project, title=title)
     if coordinator:
         block, name = meta(project).get("coordinator_block"), "coordinator - " + title
@@ -881,8 +902,6 @@ def cmd_rename(a):
             if block in [b["id"] for b in w["blocks"]]:
                 rex("window", "rename", "-s", coordinator, w["id"], name, check=False)
                 rex("block", "rename", "-s", coordinator, block, name, check=False)
-    if workers:
-        rex("session", "rename", workers, title + " workers")
     print("renamed to %s%s" % (title, "" if coordinator else " (no coordinator session found, title saved)"))
 
 
@@ -898,15 +917,46 @@ def cmd_end(a):
     live = sessions()
     if live is None:
         sys.exit("cannot reach the Rex server")
-    for role in ("workers", "coordinator"):
-        sid = session_of(project, role, live)
-        if sid:
-            rex("kill", sid, check=False)
-            print("killed the %s session" % role)
+    sid = session_of(project, "coordinator", live)
+    if sid:
+        rex("kill", sid, check=False)
+        print("killed the project session")
+
+
+def cmd_doctor(a):
+    """Checks what rex-proj, the coordinator and the workers need; exits 1 if anything is missing."""
+    claude_dir = os.path.join(HOME, ".claude")
+    checks = [
+        ("rex", REX, "put rex on PATH or set REX_BIN"),
+        ("gh", GH, "install the GitHub CLI or set GH_BIN"),
+        ("claude", shutil.which("claude"), "install Claude Code"),
+        ("git", shutil.which("git"), "install git"),
+        ("rex-wt", os.access(os.path.join(os.path.dirname(SELF), "rex-wt"), os.X_OK) or None, "install.sh links it next to rex-proj"),
+    ]
+    for agent in ("rex-coordinator", "rex-worker"):
+        path = os.path.join(claude_dir, "agents", agent + ".md")
+        checks.append((agent + " agent", os.path.exists(path) or None, "run install.sh"))
+    checks.append(("rex-projects skill", os.path.exists(os.path.join(claude_dir, "skills", "rex-projects", "SKILL.md")) or None, "run install.sh"))
+    try:
+        os.makedirs(STATE_ROOT, exist_ok=True)
+        writable = os.access(STATE_ROOT, os.W_OK) or None
+    except OSError:
+        writable = None
+    checks.append(("state dir " + STATE_ROOT, writable, "make it writable or set REX_PROJECTS_STATE"))
+    if REX:
+        checks.append(("Rex server", sessions() is not None or None, "start Rex"))
+    if GH:
+        ok = subprocess.run([GH, "auth", "status"], capture_output=True).returncode == 0
+        checks.append(("gh auth", ok or None, "run gh auth login"))
+    bad = 0
+    for name, ok, fix in checks:
+        print("%s %s%s" % ("ok  " if ok else "FAIL", name, "" if ok else ": " + fix))
+        bad += not ok
+    sys.exit(1 if bad else 0)
 
 
 def cmd_ls(a):
-    st, tasks = load_tasks(a.project, live_workers(a.project, reap=True))
+    st, tasks = load_tasks(a.project, live_workers(a.project))
     if a.json:
         print(json.dumps(tasks, indent=1))
         return
@@ -952,7 +1002,7 @@ def cmd_watch(a):
     base = {"tasks": base.get("tasks") or {}, "prs": base.get("prs") or {}, "stale": base.get("stale") or []}
     start, last_pr = time.time(), 0
     while True:
-        st, tasks = load_tasks(project, live_workers(project, reap=True))
+        st, tasks = load_tasks(project, live_workers(project))
         now_tasks = snapshot(tasks)
         events = []
         for tid, state in now_tasks.items():
@@ -1043,7 +1093,8 @@ def main():
     p.add_argument("--pr-interval", type=int, default=150)
     p.add_argument("--max", type=int, default=1800)
     add("check", cmd_check, "list what makes the dashboard disagree with workers and PRs; exit 1 if any")
-    add("end", cmd_end, "kill the project's session (and a legacy workers session)")
+    add("end", cmd_end, "kill the project's session")
+    sub.add_parser("doctor", help="check that rex, gh, claude, the agents and the state dir are ready").set_defaults(func=cmd_doctor)
     p = add("worker", cmd_worker, "internal: supervises the agent inside a worker pane")
     p.add_argument("task")
 
