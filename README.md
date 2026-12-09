@@ -9,7 +9,7 @@ Claude Code skill for running projects in Rex with a coordinator agent, a live d
 
 Install with `./install.sh`, which symlinks these into `~/.claude` and `~/.config/rex/bin`. If the files already exist there as regular files, remove them first. Then run `~/.config/rex/bin/rex-proj doctor`.
 
-Optional environment variables:
+Optional settings, as environment variables or `KEY=value` lines in `~/.config/rex/rex-proj.conf` (the environment wins):
 
 | Variable | Default | Effect |
 | --- | --- | --- |

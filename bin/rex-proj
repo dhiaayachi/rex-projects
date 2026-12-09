@@ -14,6 +14,15 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 HOME = os.path.expanduser("~")
+CONFIG = os.path.join(HOME, ".config/rex/rex-proj.conf")
+try:
+    with open(CONFIG) as _f:
+        for _line in _f:
+            _key, _sep, _value = _line.strip().partition("=")
+            if _sep and not _key.startswith("#"):
+                os.environ.setdefault(_key.strip(), _value.strip())
+except OSError:
+    pass
 STATE_ROOT = os.environ.get("REX_PROJECTS_STATE", os.path.join(HOME, ".local/state/rex-projects"))
 REX_MAC_APP = os.path.join(
     HOME, "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex")
@@ -34,6 +43,7 @@ LIVE = ("starting", "working")
 TERMINAL = ("done", "blocked", "failed")
 FINISHED = ("done", "cleaned", "cancel", "merged", "parked")
 MAX_PANES = 4
+STATUS_STALE = 1800
 TICK, POLL, PR_TTL, PR_MIN, LIVE_TTL = 5, 0.5, 60, 10, 15
 
 PR_RE = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
@@ -223,6 +233,7 @@ def load_tasks(project, live=None):
     if not isinstance(st, dict):
         st = {"_broken": True} if os.path.exists(sdir(project, "state.json")) else {}
     tasks, seen, started = [], set(), meta(project).get("started") or []
+    started_at = meta(project).get("started_at") or {}
 
     def add(tid, stream, rec):
         status = read_status(project, tid)
@@ -250,7 +261,7 @@ def load_tasks(project, live=None):
         after = rec.get("after") or []
         tasks.append({
             "id": tid, "stream": stream or (pane or {}).get("tab", ""), "state": state,
-            "raw": status["state"] if status else None, "note": note, "mtime": mtime, "pane": bool(pane), "managed": managed,
+            "raw": status["state"] if status else None, "note": note, "mtime": mtime, "since": started_at.get(tid), "pane": bool(pane), "managed": managed,
             "prs": [u for u in dict.fromkeys(prs) if isinstance(u, str) and PR_RE.search(u)],
             "goal": str(rec.get("goal") or ""), "linear": str(rec.get("linear") or ""),
             "name": str(rec.get("name") or (meta(project).get("names") or {}).get(tid) or ""),
@@ -438,6 +449,29 @@ def clock(now):
         return utc
 
 
+EVENT_TS_RE = re.compile(r"^(?:(\d{4})-)?(?:(\d{2})-(\d{2})[ T])?(\d{1,2}):(\d{2})(?::\d{2})?Z?\s+")
+
+
+def event_line(line, now):
+    """An events.log line with its leading UTC timestamp, in whatever form, shown as an age."""
+    m = EVENT_TS_RE.match(line)
+    if not m:
+        return line
+    year, month, day, hour, minute = m.groups()
+    ref = datetime.datetime.fromtimestamp(now, datetime.timezone.utc)
+    try:
+        when = ref.replace(year=int(year or ref.year), month=int(month or ref.month), day=int(day or ref.day),
+                           hour=int(hour), minute=int(minute), second=0, microsecond=0)
+    except ValueError:
+        return line
+    if when > ref + datetime.timedelta(minutes=5):
+        if not month:
+            when -= datetime.timedelta(days=1)
+        elif not year:
+            when = when.replace(year=when.year - 1)
+    return "%6s ago  %s" % (age(now - when.timestamp()), line[m.end():])
+
+
 def tail(path, count):
     try:
         with open(path) as f:
@@ -519,8 +553,7 @@ def build(project, st, tasks, prs, pr_time, detail, moved=None):
         summary.append((YELLOW if phase == "planning" else CYAN if phase == "executing" else GREEN) + BOLD + phase.upper() + RESET + DIM)
     if working:
         summary.append("%s%d working%s" % (CYAN, len(working), RESET + DIM))
-    if alarms:
-        summary.append("%s%d need attention%s" % (YELLOW, len(alarms), RESET + DIM))
+    needs_at = len(summary)
     summary.append("%d/%d done" % (done, len(tasks)))
     if st.get("linear_sync"):
         summary.append("Linear sync")
@@ -529,12 +562,7 @@ def build(project, st, tasks, prs, pr_time, detail, moved=None):
     except OSError:
         plan_age = ""
     read = "PRs %s ago" % age(now - pr_time) if pr_time else "reading PRs"
-    out = [BOLD + title_of(project).upper() + RESET + "  " + DIM + clock(now) + RESET,
-           DIM + " · ".join(summary) + RESET,
-           DIM + " · ".join(p for p in (plan_age, read) if p) + RESET]
-    if st.get("_broken"):
-        out.append(RED + "state.json is not valid JSON: the plan is not shown" + RESET)
-
+    out = []
     waiting = waiting_on_user(project, st)
     stale = stale_waiting(waiting, {u: (i or {}).get("state") for u, i in prs.items()})
     needs = []
@@ -543,7 +571,13 @@ def build(project, st, tasks, prs, pr_time, detail, moved=None):
         if i in stale:
             needs.append(DIM + head + RESET + YELLOW + "  (stale? %s)" % stale[i] + RESET)
         else:
-            needs.append(head)
+            tags = []
+            for url in urls:
+                if mentions(head, url) and prs.get(url):
+                    rank, color, mark, text = pr_verdict(prs[url])
+                    many = len([u for u in urls if mentions(head, u)]) > 1
+                    tags.append(color + ("#%s %s" % (PR_RE.search(url).group(2), text) if many else text) + RESET)
+            needs.append(head + ("  " + DIM + "[" + RESET + (DIM + ", " + RESET).join(tags) + DIM + "]" + RESET if tags else ""))
     for t in alarms:
         if not named_in(t, waiting):
             color, mark, name = STYLE.get(t["state"], ("", "●", t["state"]))
@@ -553,16 +587,29 @@ def build(project, st, tasks, prs, pr_time, detail, moved=None):
         if rank == 1 and not any(mentions(w, url) for w in waiting):
             needs.append("%s%s%s %s%s" % (color, text, RESET, pr_label(url), new(url)))
     if needs:
+        summary.insert(needs_at, "%s%d need you%s" % (YELLOW + BOLD, len(needs), RESET + DIM))
         out += ["", YELLOW + BOLD + "NEEDS YOU (%d)" % len(needs) + RESET]
         out += [" %d. %s" % (i, w) for i, w in enumerate(needs, 1)]
+    head = [BOLD + title_of(project).upper() + RESET + "  " + DIM + clock(now) + RESET,
+            DIM + " · ".join(summary) + RESET,
+            DIM + " · ".join(p for p in (plan_age, read) if p) + RESET]
+    if st.get("_broken"):
+        head.append(RED + "state.json is not valid JSON: the plan is not shown" + RESET)
+    out = head + out
 
     width = min(30, max([len(t["name"] or t["id"]) for t in tasks] or [0]))
     if working:
         out += ["", BOLD + "WORKING" + RESET]
         for t in working:
-            since = age(now - t["mtime"]) if t["mtime"] else ""
+            run = "running %s" % age(now - t["since"]) if t["since"] else ""
+            quiet = now - t["mtime"] if t["mtime"] else 0
+            upd = ("updated %s ago" % age(quiet)) if t["mtime"] else ""
+            upd = (YELLOW + upd + RESET + DIM) if quiet >= STATUS_STALE else upd
+            times = DIM + " · ".join(p for p in (run, upd) if p) + RESET
             note = DIM + t["note"] + RESET if detail and t["note"] else ""
-            out.append(" %s●%s %-*s %s%-5s%s %s%s" % (CYAN, RESET, width, t["name"] or t["id"], DIM, since, RESET, note, new(t["id"])))
+            out.append(" %s●%s %-*s  %s%s" % (CYAN, RESET, width, t["name"] or t["id"], times, new(t["id"])))
+            if note:
+                out.append("   " + note)
 
     rows = []
     for url in urls:
@@ -585,6 +632,17 @@ def build(project, st, tasks, prs, pr_time, detail, moved=None):
         out += ["", BOLD + "NEXT" + RESET + DIM + "  %d ready of %d planned" % (len(ready), len(planned)) + RESET]
         for t in ready[:3]:
             out.append(" %s○%s %-*s %s%s%s" % (DIM, RESET, width, t["id"], DIM, t["goal"], RESET))
+        if not ready:
+            for t in planned[:3]:
+                why = []
+                for dep in t["after"]:
+                    d = ids.get(dep)
+                    if not d or finished(d["state"]):
+                        continue
+                    pr = next((u for u in d["prs"] if prs.get(u)), None)
+                    why.append("%s (%s)" % (dep, pr_label(pr) + " " + pr_verdict(prs[pr])[3] if pr else d["state"]))
+                out.append(" %s○%s %-*s %swaits on %s%s" % (DIM, RESET, width, t["id"], DIM,
+                                                          ", ".join(why) or "nothing listed: check after", RESET))
 
     if detail == 2:
         open_streams = []
@@ -598,7 +656,7 @@ def build(project, st, tasks, prs, pr_time, detail, moved=None):
 
     events = tail(sdir(project, "events.log"), (0, 2, 3)[detail])
     if events:
-        out += ["", BOLD + "RECENT" + RESET] + [" " + DIM + e + RESET for e in events]
+        out += ["", BOLD + "RECENT" + RESET] + [" " + DIM + event_line(e, now) + RESET for e in events]
     return out
 
 
@@ -606,6 +664,8 @@ def render(project, st, tasks, prs, pr_time, fit, moved=None):
     if not fit:
         return "\n".join(build(project, st, tasks, prs, pr_time, 2, moved))
     size = shutil.get_terminal_size((100, 40))
+    if meta(project).get("dash_columns") != size.columns:
+        save_meta(project, dash_columns=size.columns)
     for detail in (2, 1, 0):
         lines = build(project, st, tasks, prs, pr_time, detail, moved)
         if len(lines) <= size.lines - 1:
@@ -663,7 +723,14 @@ def cmd_dash(a):
     if a.once:
         st, tasks = load_tasks(project, live_workers(project))
         refresh_prs(pr_urls(project, st, tasks), prs, stamp)
-        print(render(project, st, tasks, prs, stamp[0], sys.stdout.isatty()))
+        if sys.stdout.isatty():
+            print(render(project, st, tasks, prs, stamp[0], True))
+        else:
+            text = render(project, st, tasks, prs, stamp[0], False)
+            if not a.full:
+                cols = int(os.environ.get("COLUMNS") or 0) or meta(project).get("dash_columns") or 100
+                text = "\n".join(clip(line, cols) for line in text.splitlines())
+            print(text)
         return
     loaded, live, live_time = os.path.getmtime(SELF), None, 0
     sig, plan_sig, urls, drawn, frame = None, None, None, 0, ""
@@ -791,7 +858,8 @@ def cmd_start(a):
     write_text(tfile(project, task, ".status"), "STATE: starting\n")
     m = meta(project)
     save_meta(project, started=sorted(set(m.get("started") or []) | {task}),
-              names=dict(m.get("names") or {}, **{task: name}))
+              names=dict(m.get("names") or {}, **{task: name}),
+              started_at=dict(m.get("started_at") or {}, **{task: time.time()}))
     wins = windows(sid) or []
     tabs = [w for w in wins if w["label"] == stream or re.fullmatch(re.escape(stream) + r" \d+", w["label"])]
     room = [w for w in tabs if w["blocks"] and len(w["blocks"]) < MAX_PANES]
@@ -1075,6 +1143,7 @@ def main():
     p.add_argument("title")
     p = add("dash", cmd_dash, "live dashboard")
     p.add_argument("--once", action="store_true")
+    p.add_argument("--full", action="store_true", help="with --once: do not clip lines to the pane width")
     p = add("start", cmd_start, "start a disposable worker for a task that has a brief")
     p.add_argument("task")
     p.add_argument("--stream", required=True, help="the stream's tab in the project session, a short human name")
