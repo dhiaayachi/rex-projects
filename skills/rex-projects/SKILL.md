@@ -1,0 +1,58 @@
+---
+name: rex-projects
+description: Start or steer project work in Rex. Always uses the coordinator/workers model - each project is one Rex session, named after its Linear project or Notion doc, where a rex-coordinator agent ("coordinator - <project>") brainstorms and plans with the user beside a live dashboard. When the user starts execution, disposable rex-worker agents run in the same session (a tab per work stream, a split pane per task, each named for what it does), are killed after each task and exchange task briefs and reports with the coordinator, which can amend a running worker's brief and tell it so with rex send. Use whenever the user asks to start, plan, run, coordinate or work on a project, goal, idea, Linear project or set of PRs in Rex.
+---
+
+Every project runs the same way, whatever its size. Do not brainstorm, plan or do the project's work
+here, and do not start workers yourself: start the project's coordinator, which does the rest with the
+user.
+
+- One Rex session per project, `<title>`, and everything of the project runs in it.
+- Planning, how every project starts: one tab, `coordinator - <title>`, split in two. Left, the
+  rex-coordinator agent (pane and Claude session also `coordinator - <title>`), where the user
+  brainstorms and plans. Right, a live dashboard that leads with what needs the user, then running
+  workers, PRs and what is next. It redraws within a second of any state change and re-reads PRs
+  every minute. The coordinator writes every change to the project's state before telling the user,
+  and runs `rex-proj check` before ending a turn.
+- Execution, once the user tells the coordinator to start: one more tab per work stream in the same
+  session, one split pane per task, each a rex-worker in its own git worktree. Each pane and its Claude
+  session is named for what the worker does ("Fix #7859 conflict"). A worker gets a brief, writes a
+  report, and its pane closes; a stream's tab closes with its last pane.
+- Each project has its own coordinator. A coordinator works only on its own project.
+- Linear: the coordinator reads it, and keeps it up to date only if the user asks for that when they
+  start execution.
+
+```sh
+P="$HOME/.config/rex/bin/rex-proj"
+REX=$(command -v rex || echo "$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex")
+```
+
+1. For each project, resolve:
+   - `TITLE`: a short, clear name, two to four words: the Linear project's name, or the Notion doc's
+     title (read it when you were only given a URL), shortened if long. The session and the coordinator
+     are named after it. If no Linear project or Notion doc names the project, or the name would not
+     tell the user at a glance what the project is, ask the user for the name before starting it.
+   - `PROJECT`: the same in short kebab-case. It keys the project's state directory and never changes.
+   - `REPO`: absolute path to its git checkout, or `none` when tasks span repos or it is not known yet.
+   - The goal, in the user's words or as the Linear URL, however rough, and any base branch they named.
+   Do not ask the user to refine the goal here: that is the coordinator's planning conversation.
+2. Check `"$REX" ls --json`. If the project already runs in a session under another name, ask the user
+   before creating a second coordinator.
+3. Start it:
+
+```sh
+"$P" init "$PROJECT" --title "$TITLE" --repo "$REPO" --base "<base or default>" --goal "<goal>"
+```
+
+   It prints `{"session_id": "...", "coordinator_block": "...", "existing": false}` after creating the
+   session `$TITLE` with both panes; the coordinator's tab, pane and Claude session are named
+   `coordinator - $TITLE`. `"existing": true` means the project already has its coordinator and nothing
+   was created: send the new instructions to that block instead (`rex send`, then `rex send-key enter`,
+   only while it waits at its prompt).
+4. If exactly one Rex app is connected and the user wants to see it, show it with
+   `"$REX" do session.select session_id=<id>` (client action; skip it if Remote Control refuses).
+5. Report one line per project: session name and ID. Tell the user the coordinator is ready to plan
+   with them in its pane, that nothing runs until they tell it to start executing, and that they can
+   ask it then to keep Linear up to date.
+
+Never rename or close sessions of other projects, including "Onboarding".
