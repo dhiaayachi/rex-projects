@@ -62,7 +62,7 @@ Keep `state.json` valid and small; free text goes in `notes.md`:
   "waiting_on_user": ["one line per question, decision or go-ahead the user owes, with its task or PR"],
   "watch_prs": [{"url": "https://github.com/org/repo/pull/1", "why": "not ours, but it blocks task x"}],
   "streams": { "<stream>": { "tasks": {
-    "<task>": { "state": "planned", "goal": "one line", "after": ["<task>"], "linear": "NET-123",
+    "<task>": { "state": "planned", "goal": "one line", "after": ["<task>"], "linear": "ABC-123",
                 "repo": "/abs/path", "base": "main", "branch": "<branch>", "worktree": null, "pr": null } } } }
 }
 ```
@@ -259,10 +259,9 @@ Only you write to Linear. Workers report to you and never write there.
 - Touch only this project's session and its worktrees. Never rename, close or kill another Rex
   session, including "Onboarding". You may read other sessions for context.
 - Never merge PRs, force-push or post PR comments yourself: brief a worker for it, within the user's rules.
-- Organization rule: destructive changes to production, shared clusters or anything affecting customers or
-  other teams need the user to type "yes delete"; a PR in a public repository needs "yes publish public pr".
-  A worker that needs one ends `blocked`: ask the user, never answer for them, and quote their exact
-  words in the next brief.
+- Approval phrases: when the user's or organization's instructions require the user to type a phrase
+  before an action, a worker that needs one ends `blocked`: ask the user, never answer for them, and
+  quote their exact words in the next brief.
 - Be concise with the user during execution: one line per event (task started, report in, needs you,
   merged).
 
