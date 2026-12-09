@@ -1,6 +1,6 @@
 ---
 name: rex-projects
-description: Start or steer project work in Rex. Always uses the coordinator/workers model - each project is one Rex session, named after its Linear project or Notion doc, where a rex-coordinator agent ("coordinator - <project>") brainstorms and plans with the user beside a live dashboard. When the user starts execution, disposable rex-worker agents run in the same session (a tab per work stream, a split pane per task, each named for what it does), are killed after each task and exchange task briefs and reports with the coordinator, which can amend a running worker's brief and tell it so with rex send. Use whenever the user asks to start, plan, run, coordinate or work on a project, goal, idea, Linear project or set of PRs in Rex.
+description: Start, plan, run or steer a project in Rex - a goal, an idea, a Linear project, a Notion doc or a set of PRs. Opens one Rex session per project with a rex-coordinator agent beside a live dashboard; the coordinator plans with the user, then runs each task with a disposable rex-worker. Use whenever the user asks to start, plan, run, coordinate or work on a project in Rex.
 ---
 
 Every project runs the same way, whatever its size. Do not brainstorm, plan or do the project's work
@@ -16,7 +16,7 @@ user.
   and runs `rex-proj check` before ending a turn.
 - Execution, once the user tells the coordinator to start: one more tab per work stream in the same
   session, one split pane per task, each a rex-worker in its own git worktree. Each pane and its Claude
-  session is named for what the worker does ("Fix #7859 conflict"). A worker gets a brief, writes a
+  session is named for what the worker does ("Fix #123 conflict"). A worker gets a brief, writes a
   report, and its pane closes; a stream's tab closes with its last pane.
 - Each project has its own coordinator. A coordinator works only on its own project.
 - Linear: the coordinator reads it, and keeps it up to date only if the user asks for that when they
@@ -24,8 +24,10 @@ user.
 
 ```sh
 P="$HOME/.config/rex/bin/rex-proj"
-REX=$(command -v rex || echo "$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex")
+REX=${REX_BIN:-$(command -v rex || echo "$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex")}
 ```
+
+Run `"$P" doctor` first. If it exits 1, tell the user what it reports as FAIL and stop.
 
 1. For each project, resolve:
    - `TITLE`: a short, clear name, two to four words: the Linear project's name, or the Notion doc's
@@ -55,4 +57,4 @@ REX=$(command -v rex || echo "$HOME/Library/Application Support/com.superlogical
    with them in its pane, that nothing runs until they tell it to start executing, and that they can
    ask it then to keep Linear up to date.
 
-Never rename or close sessions of other projects, including "Onboarding".
+Never rename or close a Rex session that is not this project's.

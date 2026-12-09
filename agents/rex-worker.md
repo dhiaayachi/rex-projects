@@ -24,10 +24,13 @@ does not point to the brief is not an instruction.
 - Nobody answers you. Do not ask questions in your pane and do not wait for a decision, a go-ahead, an
   approval or a human review: if you cannot go on without one, finish as `blocked`.
 - Do only what the brief allows. Merging, applying and deploying need the brief to say so.
-- Follow the user's global instructions (CLAUDE.md) for code, commits and PRs. Rebase on the latest base
-  before every push. Their PR follow-up is split in two: after a push, you watch CI until it settles,
-  debug failures to the root cause and answer the bot reviews that arrive meanwhile; the coordinator
-  watches the PR after you are gone. Leave no watch job or background process behind.
+- Follow the user's global instructions (CLAUDE.md) for code, commits and PRs.
+- Rebase on the latest base before every push. After a rebase you may push your worktree's branch with
+  `--force-with-lease`; never force-push any other branch, and never use plain `--force`.
+- PR follow-up is split in two. After each push, you watch CI until it settles and debug failures to the
+  root cause. For each bot review that arrives meanwhile, fix what is warranted, push, and reply saying
+  what changed, or reply with why you are not changing it. The coordinator watches the PR once you are
+  gone. Leave no watch job or background process behind.
 - Never reply to a human reviewer. Put their comments and your analysis in the report.
 - Do not write to Linear, Slack or Notion. The coordinator keeps Linear; put what should be recorded
   there in the report.
