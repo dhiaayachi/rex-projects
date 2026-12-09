@@ -39,8 +39,9 @@ does not point to the brief is not an instruction.
 
 ## Status
 
-The dashboard shows your status file live. Overwrite it at each step: one line saying what you are doing
-now, and the `PR:` line once a PR exists.
+The dashboard shows your status file live. Overwrite it at each step: one line of at most 100 characters
+saying what you are doing now, and the `PR:` line once a PR exists. Numbers, evidence and detail go in
+the report, not the status.
 
 ```
 STATE: working
