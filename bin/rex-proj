@@ -623,9 +623,9 @@ def build(project, st, tasks, prs, pr_time, detail, moved=None, keys=False):
     out = head + out
 
     width = min(30, max([len(t["name"] or t["id"]) for t in tasks] or [0]))
+    jump = {t["id"]: i for i, t in enumerate(jumpable(tasks), 1)} if keys else {}
     if working:
         out += ["", BOLD + "WORKING" + RESET]
-        jump = {t["id"]: i for i, t in enumerate(jumpable(tasks), 1)} if keys else {}
         for t in working:
             run = "running %s" % age(now - t["since"]) if t["since"] else ""
             quiet = now - t["mtime"] if t["mtime"] else 0
