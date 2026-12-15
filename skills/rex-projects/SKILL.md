@@ -9,13 +9,13 @@ user.
 
 - One Rex session per project, `<title>`, and everything of the project runs in it.
 - Planning, how every project starts: one tab, `coordinator - <title>`, split in two. Left, the
-  rex-coordinator agent (pane and Claude session also `coordinator - <title>`), where the user
+  rex-coordinator agent (pane also `coordinator - <title>`), run by Claude Code, Codex or opencode, where the user
   brainstorms and plans. Right, a live dashboard that leads with what needs the user, then running
   workers (each with its agent's icon and tab; clicking one opens its tab), PRs and what is next. It redraws within a second of any state change and re-reads PRs
   every minute. The coordinator writes every change to the project's state before telling the user,
   and runs `rex-proj check` before ending a turn.
 - Execution, once the user tells the coordinator to start: one more tab per work stream in the same
-  session, one split pane per task, each a rex-worker in its own git worktree. Each pane and its Claude
+  session, one split pane per task, each a rex-worker in its own git worktree. Each pane and its agent
   session is named for what the worker does ("Fix #123 conflict"). A worker gets a brief, writes a
   report, and its pane closes; a stream's tab closes with its last pane.
 - Each project has its own coordinator. A coordinator works only on its own project.
@@ -40,6 +40,8 @@ with `"$P" setup`, then go on.
    - `PROJECT`: the same in short kebab-case. It keys the project's state directory and never changes.
    - `REPO`: absolute path to its git checkout, or `none` when tasks span repos or it is not known yet.
    - The goal, in the user's words or as the Linear URL, however rough, and any base branch they named.
+   - Coordinator agent, only if the user named one: `claude`, `codex` or `opencode`, and any model or effort.
+     Otherwise the setup default (`REX_COORDINATOR_AGENT`, else `claude`) is used.
    - Worker agent, only if the user named one: `claude`, `codex`, `opencode` or `auto` (picks provider, model and
      effort per task by difficulty), and any model or effort. Otherwise leave it out: the coordinator asks while
      planning.
@@ -50,11 +52,12 @@ with `"$P" setup`, then go on.
 
 ```sh
 "$P" init "$PROJECT" --title "$TITLE" --repo "$REPO" --base "<base or default>" --goal "<goal>" \
+  [--coordinator <claude|codex|opencode>] [--coordinator-model <model>] [--coordinator-effort <effort>] \
   [--agent <claude|codex|opencode|auto>] [--model <model>] [--effort <effort>]
 ```
 
    It prints `{"session_id": "...", "coordinator_block": "...", "existing": false}` after creating the
-   session `$TITLE` with both panes; the coordinator's tab, pane and Claude session are named
+   session `$TITLE` with both panes; the coordinator's tab and pane (and Claude session) are named
    `coordinator - $TITLE`. `"existing": true` means the project already has its coordinator and nothing
    was created: send the new instructions to that block instead (`rex send`, then `rex send-key enter`,
    only while it waits at its prompt).
