@@ -48,6 +48,36 @@ DIFFICULTIES = ("easy", "medium", "hard")
 BUDGET = int(os.environ.get("REX_WORKER_BUDGET_MINUTES") or 60)
 HARD_FACTOR = float(os.environ.get("REX_WORKER_HARD_FACTOR") or 3)
 BRIEF_SECTIONS = (("Goal", r"Goal"), ("Done when", r"Done(?: when)?"))
+POLICY = {
+    "bot_reviews": ("How should workers handle bot reviews (Copilot, CodeRabbit, ...)?", {
+        "fix-and-reply": "For each bot review comment, fix what is warranted and push, then reply saying what changed, "
+                         "or reply with why you are not changing it.",
+        "fix": "For each bot review comment, fix what is warranted and push. Do not reply on the PR; list each "
+               "comment and what you did in the report.",
+        "report": "Do not act on bot review comments. List each one with your assessment in the report.",
+    }),
+    "human_reviews": ("Who answers human reviewers?", {
+        "user": "Never reply to a human reviewer and never push changes in answer to one unless the brief says the "
+                "user approved it. Put their comments and your analysis in the report.",
+        "workers": "Address human review comments: fix what is warranted, push, and reply saying what changed or why not.",
+    }),
+    "merge": ("When may a worker merge a PR?", {
+        "brief": "Merge a PR only when the brief says to.",
+        "never": "Never merge a PR. The user merges.",
+    }),
+    "attribution": ("Should messages agents post (PR replies, issue comments) say an AI agent wrote them for the user?", {
+        "on": "Every comment or message you post says it was written by an AI agent on the user's behalf.",
+        "off": "Post comments and messages without an AI attribution line.",
+    }),
+    "branch_update": ("How do workers bring a branch up to date with its base before pushing?", {
+        "rebase": "Rebase on the latest base before every push. After a rebase you may push your worktree's branch "
+                  "with --force-with-lease; never force-push any other branch, and never use plain --force.",
+        "merge": "Merge the latest base into your branch before every push. Never force-push.",
+    }),
+}
+POLICY_DEFAULTS = {"bot_reviews": "fix-and-reply", "human_reviews": "user", "merge": "brief", "attribution": "on",
+                   "branch_update": "rebase"}
+POLICY_START, POLICY_END = "<!-- rex-proj policy: start -->", "<!-- rex-proj policy: end -->"
 ICONS = {"claude": ("\033[38;5;209m", "✻"), "codex": ("\033[97m", "◎"), "opencode": ("\033[38;5;111m", "▣")}
 ROUTES_FILE = os.environ.get("REX_WORKER_ROUTES", os.path.join(HOME, ".config/rex/rex-proj-routes.json"))
 DEFAULT_ROUTES = {
@@ -905,6 +935,7 @@ def cmd_init(a):
             "project": project, "phase": "planning", "linear_sync": False, "goal": a.goal,
             "repo": repo or "none", "base": a.base, "waiting_on_user": [], "watch_prs": [], "streams": {},
             "worker": {k: v for k, v in (("agent", a.agent), ("model", a.model), ("effort", a.effort)) if v}})
+    ensure_policy(project)
     print(json.dumps({"session_id": sid, "coordinator_block": block, "existing": False}))
 
 
@@ -987,9 +1018,10 @@ def worker_command(choice, brief, session_name):
         cmd += ["--model", model] if model else []
         cmd += ["--effort", effort] if effort else []
         return cmd + extra + ["Read your brief at %s and follow it." % brief]
-    prompt = ("You are a rex-worker. Your role and rules are in %s: read it first and ignore its frontmatter. "
-              "Follow the user's global instructions in %s where they apply. Then read your brief at %s and follow it."
-              % (worker_rules(), os.path.join(HOME, ".claude", "CLAUDE.md"), brief))
+    claude_md = os.path.join(HOME, ".claude", "CLAUDE.md")
+    prompt = ("You are a rex-worker. Your role and rules are in %s: read it first and ignore its frontmatter. %s"
+              "Then read your brief at %s and follow it." % (worker_rules(), (
+                  "Follow the user's instructions in %s where they apply. " % claude_md) if os.path.exists(claude_md) else "", brief))
     if agent == "codex":
         cmd += ["-m", model] if model else []
         cmd += ["-c", 'model_reasoning_effort="%s"' % effort] if effort else []
@@ -1004,6 +1036,39 @@ def worker_command(choice, brief, session_name):
 
 def runner_label(choice):
     return " ".join(p for p in (choice["agent"], choice.get("model"), choice.get("effort")) if p)
+
+
+def policy_values():
+    """The configured value of each policy setting, from REX_POLICY_<NAME>, falling back to the default."""
+    values = {}
+    for key, (question, choices) in POLICY.items():
+        value = (os.environ.get("REX_POLICY_" + key.upper()) or POLICY_DEFAULTS[key]).strip().lower()
+        values[key] = value if value in choices else POLICY_DEFAULTS[key]
+    return values
+
+
+def policy_text(values=None):
+    values = values or policy_values()
+    lines = [POLICY_START, "## Defaults from rex-proj setup", "",
+             "Rules below this block, or a later change to one of these lines, win over these defaults.", ""]
+    lines += ["- " + POLICY[key][1][values[key]] for key in POLICY]
+    return "\n".join(lines + [POLICY_END]) + "\n"
+
+
+def ensure_policy(project):
+    """Adds the setup defaults to the project's rules.md once; later edits to the file are kept."""
+    path = sdir(project, "rules.md")
+    try:
+        with open(path) as f:
+            text = f.read()
+    except OSError:
+        text = ""
+    if POLICY_START not in text:
+        write_text(path, policy_text() + ("\n" + text if text else ""))
+
+
+def cmd_policy(a):
+    print(policy_text(), end="")
 
 
 def cmd_start(a):
@@ -1022,6 +1087,7 @@ def cmd_start(a):
         if not m or not m.group(1).strip():
             sys.exit("brief %s has no '## %s' section: a worker needs one clear goal and checkable done criteria" % (brief, section))
     budget = a.budget or BUDGET
+    ensure_policy(project)
     if not os.path.isdir(cwd):
         sys.exit("no such directory: " + cwd)
     plan = read_json(sdir(project, "state.json"), {})
@@ -1211,6 +1277,7 @@ def set_conf(values):
         else:
             out.append(line)
     out += ["%s=%s" % (k, v) for k, v in todo.items() if v is not None]
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
     write_text(CONFIG, "\n".join(out) + "\n")
 
 
@@ -1227,7 +1294,7 @@ def cmd_setup(a):
     found = [x for x in AGENTS if agent_bin(x)]
     if not found:
         sys.exit("no worker agent installed: install one of %s" % ", ".join(AGENTS))
-    interactive = not a.yes and sys.stdin.isatty() and not (a.agent or a.route)
+    interactive = not a.yes and sys.stdin.isatty() and not (a.agent or a.route or a.rule)
     agent, model, effort = a.agent, a.model, a.effort
     routes = {}
     for item in a.route or []:
@@ -1249,6 +1316,26 @@ def cmd_setup(a):
         for level in DIFFICULTIES:
             answer = ask("  %s" % level, show(current[level]))
             routes[level] = [parse_route(r) for r in answer.split(";") if r.strip()]
+    rules = {}
+    for item in a.rule or []:
+        key, sep, value = item.partition("=")
+        key, value = key.strip().replace("-", "_"), value.strip().lower()
+        if not sep or key not in POLICY or value not in POLICY[key][1]:
+            sys.exit("bad --rule %r: use one of %s" % (item, "; ".join(
+                "%s=%s" % (k, "|".join(c)) for k, (q, c) in POLICY.items())))
+        rules[key] = value
+    if interactive:
+        print("Rules for workers (written to each project's rules.md, editable there):")
+        current = policy_values()
+        for key, (question, choices) in POLICY.items():
+            answer = ask("  %s (%s)" % (question, ", ".join(choices)), current[key]).lower()
+            while answer not in choices:
+                answer = ask("  use one of %s" % ", ".join(choices), current[key]).lower()
+            rules[key] = answer
+    if rules:
+        set_conf({"REX_POLICY_" + k.upper(): v for k, v in rules.items()})
+        os.environ.update({"REX_POLICY_" + k.upper(): v for k, v in rules.items()})
+        print("wrote REX_POLICY_* to " + CONFIG)
     agent = (agent or "").lower() or None
     if agent and agent not in AGENTS + ("auto",):
         sys.exit("unknown agent %s: use one of %s or auto" % (agent, ", ".join(AGENTS)))
@@ -1310,6 +1397,11 @@ def cmd_doctor(a):
         checks.append(("default worker agent " + default, agent_bin(default), "install it or change REX_WORKER_AGENT"))
     elif default != "auto":
         checks.append(("REX_WORKER_AGENT=" + default, None, "use one of %s or auto" % ", ".join(AGENTS)))
+    for key, (question, choices) in POLICY.items():
+        raw = os.environ.get("REX_POLICY_" + key.upper())
+        if raw and raw.strip().lower() not in choices:
+            checks.append(("REX_POLICY_%s=%s" % (key.upper(), raw), None, "use one of " + ", ".join(choices)))
+    print("info rules: " + ", ".join("%s=%s" % kv for kv in policy_values().items()))
     routes, error = load_routes()
     if not os.path.exists(ROUTES_FILE):
         print("info no routes file at %s: built-in routes in use; run rex-proj setup to choose" % ROUTES_FILE)
@@ -1489,7 +1581,10 @@ def main():
     p.add_argument("--route", action="append", metavar="LEVEL=AGENT[,MODEL[,EFFORT]][;...]",
                    help="auto-mode choices for easy, medium or hard, in order; repeat per difficulty")
     p.add_argument("--force", action="store_true", help="replace an existing routes file")
+    p.add_argument("--rule", action="append", metavar="NAME=VALUE",
+                   help="; ".join("%s=%s" % (k, "|".join(c)) for k, (q, c) in POLICY.items()) + " (repeat per rule)")
     p.add_argument("--yes", action="store_true", help="do not ask, even in a terminal")
+    sub.add_parser("policy", help="print the default rules that rex-proj adds to each project's rules.md").set_defaults(func=cmd_policy)
     sub.add_parser("doctor", help="check that rex, gh, claude, the agents and the state dir are ready").set_defaults(func=cmd_doctor)
     p = add("worker", cmd_worker, "internal: supervises the agent inside a worker pane")
     p.add_argument("task")

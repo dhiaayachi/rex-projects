@@ -1,80 +1,111 @@
 # rex-projects
 
-Claude Code skill for running projects in Rex with a coordinator agent, a live dashboard and disposable worker agents.
+Run a software project with a team of AI agents in [Rex](https://www.superlogical.com/rex), and watch it from one live dashboard.
 
-- `skills/rex-projects/SKILL.md`: the skill
-- `agents/`: `rex-coordinator` and `rex-worker` agent definitions
-- `bin/rex-proj`: session, dashboard and worker helper
-- `bin/rex-wt`: git worktree and task-state helper
+You describe a goal to Claude Code. A **coordinator** agent plans it with you, splits it into small tasks, and hands
+each task to a short-lived **worker** agent (Claude Code, Codex or opencode) in its own git worktree and Rex pane.
+The dashboard shows what needs you, who is working on what, and where every PR stands.
 
-Install with `./install.sh`, which symlinks these into `~/.claude` and `~/.config/rex/bin`. If the files already exist there as regular files, remove them first. In a terminal it then runs `rex-proj setup`, which asks for the worker settings. Then run `~/.config/rex/bin/rex-proj doctor`.
+![The project dashboard](docs/dashboard.png)
 
-### Installing as an agent
+> rex-projects is an independent project. It is not made by or affiliated with Superlogical, the makers of Rex.
 
-An agent that installs rex-projects runs `./install.sh` without a terminal, so nothing is asked. It then:
+## How it works
 
-1. Runs `~/.config/rex/bin/rex-proj doctor` to see which worker agents are installed.
-2. Asks the user for the default worker agent (`claude`, `codex`, `opencode` or `auto`) and, for a fixed agent,
-   any default model and effort. For `auto`, it shows the built-in routes and asks whether to change any difficulty.
-3. Writes the answers, for example:
+- **One Rex session per project.** Its first tab holds the coordinator (left) and the dashboard (right).
+- **Planning first.** You and the coordinator shape the plan: work streams, tasks, their order. Nothing runs
+  until you tell it to start.
+- **One worker per task.** Each task has a clear goal and "done when" criteria. A worker gets a brief, does the
+  task in its own worktree, pushes, writes a report and exits. The next task gets a fresh worker. Workers never
+  wait for you: when they need a decision, they stop as *blocked* and the coordinator asks you.
+- **You stay in control.** Decisions, approvals and human reviews show up under **NEEDS YOU**. What workers may do
+  on their own (answer bot reviews, merge, force-push) is set by you, once, in [rules](#rules).
+
+## Requirements
+
+- [Rex](https://www.superlogical.com/rex) on macOS or Linux
+- [Claude Code](https://claude.com/claude-code): it runs the coordinator, and workers by default
+- [GitHub CLI](https://cli.github.com) (`gh`), logged in
+- git and Python 3
+- Optional worker agents: [Codex CLI](https://github.com/openai/codex), [opencode](https://opencode.ai)
+
+## Install
+
+```sh
+git clone https://github.com/dhiaayachi/rex-projects.git
+cd rex-projects
+./install.sh
+```
+
+`install.sh` links the skill and agents into `~/.claude` and the helpers into `~/.config/rex/bin`, then asks a few
+questions: which agent runs workers, how [auto mode](#choosing-the-worker-agent) routes tasks, and the
+[rules](#rules) workers follow. Press Enter to keep a default. Check the result with:
+
+```sh
+~/.config/rex/bin/rex-proj doctor
+```
+
+Change your answers later with `~/.config/rex/bin/rex-proj setup`.
+
+<details>
+<summary>Installing with an agent</summary>
+
+An agent running `./install.sh` has no terminal, so nothing is asked. It should then:
+
+1. Run `~/.config/rex/bin/rex-proj doctor` to see which worker agents are installed.
+2. Ask you for the default worker agent (`claude`, `codex`, `opencode` or `auto`), any default model and effort,
+   whether to change the auto-mode routes, and each question in [Rules](#rules).
+3. Write the answers with `rex-proj setup`, for example:
 
    ```sh
    ~/.config/rex/bin/rex-proj setup --agent auto \
-     --route "medium=codex,gpt-5-codex,medium;claude,sonnet,medium" --route "hard=claude,opus,high"
-   ~/.config/rex/bin/rex-proj setup --agent claude --model opus --effort high
+     --route "medium=codex,gpt-5-codex,medium;claude,sonnet,medium" \
+     --rule bot_reviews=fix --rule merge=never
    ```
 
-   `setup` changes only the `REX_WORKER_*` lines of `rex-proj.conf`. It writes the routes file when there is none,
-   and otherwise changes only the difficulties passed with `--route` (`--force` rewrites the file from the built-in
-   routes). `setup --yes` with no flags writes the built-in routes for the installed agents and changes nothing else.
-4. Runs `doctor` again and reports what each difficulty resolves to.
+4. Run `doctor` again and report what each difficulty resolves to.
 
-Optional settings, as environment variables or `KEY=value` lines in `~/.config/rex/rex-proj.conf` (the environment wins):
+</details>
 
-| Variable | Default | Effect |
+## Use it
+
+In Claude Code, ask for a project:
+
+> Start a project in Rex to add Apple Pay to checkout in ~/code/shop
+
+Claude opens a Rex session named after the project, with the coordinator and the dashboard side by side. Talk to
+the coordinator to plan; say "start" when the plan is right. You can also start from a Linear project, a Notion
+doc or a set of PRs, and ask the coordinator to keep Linear up to date.
+
+### Reading the dashboard
+
+| Section | What it shows |
+| --- | --- |
+| **NEEDS YOU** | Questions, decisions and approvals waiting on you, plus blocked tasks and PRs ready to merge |
+| **WORKING** | Running workers: agent icon (✻ claude, ◎ codex, ▣ opencode), tab, run time, latest status. Yellow means over its time budget |
+| **PRS** | Every PR of the project: CI failing, changes requested, approved, in review, draft, merged |
+| **NEXT** | Planned tasks and what they wait on |
+| **RECENT** | The latest events |
+
+Click a worker, or press its number, to jump to its pane; press `c` to go back to the coordinator. The dashboard
+takes mouse clicks, so hold Option or Shift to select text in it.
+
+## Configuration
+
+### Choosing the worker agent
+
+Workers can run Claude Code, Codex or opencode. Pick one for every task, or `auto` to pick per task by difficulty.
+The coordinator rates each task `easy`, `medium` or `hard`, and auto mode uses the first installed agent listed for
+that difficulty:
+
+| Difficulty | Built-in choice | Fallbacks |
 | --- | --- | --- |
-| `REX_BIN`, `GH_BIN` | found on `PATH` | path to `rex` and `gh` |
-| `REX_TZ` | system timezone | local time shown on the dashboard, e.g. `America/Los_Angeles` |
-| `REX_BOT_LOGINS` | none | extra comma-separated GitHub logins to treat as bots |
-| `REX_PROJECTS_STATE` | `~/.local/state/rex-projects` | project state directory |
-| `REX_WORKTREES` | `~/.rex-worktrees` | where task worktrees are created |
-| `REX_WORKER_AGENT` | `claude` | default worker agent: `claude`, `codex`, `opencode` or `auto` |
-| `REX_WORKER_MODEL`, `REX_WORKER_EFFORT` | agent default | default worker model and effort, used only with `REX_WORKER_AGENT` |
-| `REX_CLAUDE_BIN`, `REX_CODEX_BIN`, `REX_OPENCODE_BIN` | found on `PATH` | path to each agent CLI |
-| `REX_CLAUDE_ARGS`, `REX_CODEX_ARGS`, `REX_OPENCODE_ARGS` | none | extra flags for that CLI, e.g. `--sandbox workspace-write` for codex |
-| `REX_WORKER_ROUTES` | `~/.config/rex/rex-proj-routes.json` | auto-mode routes file |
-| `REX_WORKER_BUDGET_MINUTES` | `60` | default time budget of a worker; `watch` reports `LONG` past it |
-| `REX_WORKER_HARD_FACTOR` | `3` | a worker is stopped and marked failed at this many times its budget; `0` turns it off |
+| easy | Claude `haiku`, effort `low` | Codex `low`, opencode |
+| medium | Claude `sonnet`, effort `medium` | Codex `medium`, opencode |
+| hard | Claude `opus`, effort `high` | Codex `high`, opencode |
 
-## Workers
-
-Workers are disposable. Each runs one task, from a brief with a `## Goal` and a `## Done when` section, writes a
-report and exits; the next task always gets a new worker. `rex-proj start` refuses a brief without those sections
-and a task ID that already had a worker, so a retry is a new task. Each worker has a time budget (`--budget`):
-`watch` reports it as `LONG` once over, and the worker is stopped at `REX_WORKER_HARD_FACTOR` times it.
-
-## Worker agents
-
-Each worker runs Claude Code, Codex or opencode. The agent, model and effort of a worker come from, in order: the
-`rex-proj start` flags (`--agent`, `--model`, `--effort`), the project's `worker` object in `state.json` (set with
-`rex-proj init --agent --model --effort`), then the `REX_WORKER_*` settings. A default model or effort applies only
-to its default agent.
-
-| Agent | Model | Effort |
-| --- | --- | --- |
-| `claude` | `--model` (`opus`, `sonnet`, `haiku` or a full name) | `--effort` (`low` to `max`) |
-| `codex` | `-m` | `-c model_reasoning_effort="<effort>"` |
-| `opencode` | `--model provider/model` | `#<variant>` appended to the model; needs a model |
-
-Claude workers load the `rex-worker` agent. Codex and opencode cannot, so their prompt tells them to read
-`agents/rex-worker.md` and `~/.claude/CLAUDE.md` before the brief. If your CLI version uses other flags, set
-`REX_<AGENT>_ARGS` or pass a full command after `--` to `rex-proj start`.
-
-`--agent auto` picks the agent, model and effort from the task's `--difficulty` (`easy`, `medium` or `hard`,
-default `medium`), which the coordinator sets for each task. Each difficulty lists choices in order, and the first
-one whose CLI is installed wins. `--model` and `--effort` still override the choice. The built-in routes use Claude
-(`haiku`/`low`, `sonnet`/`medium`, `opus`/`high`) and fall back to Codex, then opencode. A routes file replaces the
-difficulties it names:
+Change the routes with `rex-proj setup`, or edit `~/.config/rex/rex-proj-routes.json`; each difficulty you list
+replaces the built-in one:
 
 ```json
 {
@@ -84,9 +115,87 @@ difficulties it names:
 }
 ```
 
-`rex-proj setup` writes these settings (see above). `rex-proj doctor` lists the installed agents and what each difficulty resolves to. The dashboard marks each running worker with its agent's icon
-(✻ claude, ◎ codex, ▣ opencode) and its tab. Click a worker's line, or press its number, to open its tab and pane;
-`c` opens the coordinator. The dashboard captures mouse clicks, so select text in its pane with Option or Shift held.
+A project can override the default (the coordinator asks while planning), and a single task can too.
+
+> Codex and opencode support is experimental: their command-line flags for model and effort have not been
+> tested against every version. If yours differ, add flags with `REX_CODEX_ARGS` / `REX_OPENCODE_ARGS`.
+
+### Rules
+
+These decide what workers may do in your repositories without asking. `setup` asks for each one; they are written
+at the top of every project's `rules.md`, where you can change them for that project only.
+
+| Rule | Options (default first) |
+| --- | --- |
+| Bot reviews (Copilot, CodeRabbit, ...) | `fix-and-reply`: fix and reply on the PR · `fix`: fix, no reply · `report`: only report them |
+| Human reviews | `user`: workers report them and you decide · `workers`: workers address and answer them |
+| Merging | `brief`: only when the task's brief says so · `never` |
+| AI attribution | `on`: every comment agents post says an AI agent wrote it for you · `off` |
+| Updating a branch | `rebase` (then push with `--force-with-lease`) · `merge` (never force-push) |
+
+Always, whatever the rules: workers stay in their own worktree, never wait for a person, never write to issue
+trackers or chat, never use plain `--force`, and follow your own agent instructions (`CLAUDE.md`, `AGENTS.md`).
+
+### Time budgets
+
+Workers are meant to be short-lived. Each gets a time budget (60 minutes by default). Past it, the dashboard turns
+yellow and the coordinator checks on it; at three times the budget, the worker is stopped and the rest of its task
+is split into new ones.
+
+### All settings
+
+Set these as environment variables or as `KEY=value` lines in `~/.config/rex/rex-proj.conf` (the environment wins).
+`rex-proj setup` writes the worker and rule settings for you.
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `REX_WORKER_AGENT` | `claude` | default worker agent: `claude`, `codex`, `opencode` or `auto` |
+| `REX_WORKER_MODEL`, `REX_WORKER_EFFORT` | agent default | default model and effort for that agent |
+| `REX_WORKER_ROUTES` | `~/.config/rex/rex-proj-routes.json` | auto-mode routes file |
+| `REX_POLICY_BOT_REVIEWS`, `_HUMAN_REVIEWS`, `_MERGE`, `_ATTRIBUTION`, `_BRANCH_UPDATE` | see [Rules](#rules) | worker rules |
+| `REX_WORKER_BUDGET_MINUTES` | `60` | default time budget of a worker |
+| `REX_WORKER_HARD_FACTOR` | `3` | stop a worker at this many times its budget; `0` turns it off |
+| `REX_CLAUDE_ARGS`, `REX_CODEX_ARGS`, `REX_OPENCODE_ARGS` | none | extra flags for that agent's CLI |
+| `REX_CLAUDE_BIN`, `REX_CODEX_BIN`, `REX_OPENCODE_BIN`, `REX_BIN`, `GH_BIN` | found on `PATH` | path to each tool |
+| `REX_TZ` | system timezone | local time on the dashboard, e.g. `America/Los_Angeles` |
+| `REX_BOT_LOGINS` | none | extra comma-separated GitHub logins to treat as bots |
+| `REX_PROJECTS_STATE` | `~/.local/state/rex-projects` | where project state lives (set it in the conf file: Rex panes do not inherit your shell's environment) |
+| `REX_WORKTREES` | `~/.rex-worktrees` | where task worktrees are created |
+
+## Commands
+
+The coordinator drives `rex-proj` for you. These are useful by hand:
+
+| Command | Does |
+| --- | --- |
+| `rex-proj doctor` | checks that everything is installed and configured |
+| `rex-proj setup` | changes the worker agent, routes and rules |
+| `rex-proj dash <project> --once` | prints the dashboard once |
+| `rex-proj ls <project>` | lists tasks with their state and PRs |
+| `rex-proj peek <project> <task>` | shows the end of a worker's pane |
+| `rex-proj kill <project> <task>` | stops a worker |
+| `rex-proj end <project>` | closes the project's Rex session |
+
+Run `rex-proj --help` for the rest. Each project keeps its plan, briefs, reports and event log in
+`~/.local/state/rex-projects/<project>/`.
+
+## What's in the repo
+
+| Path | What it is |
+| --- | --- |
+| `skills/rex-projects/SKILL.md` | the Claude Code skill that starts a project |
+| `agents/rex-coordinator.md`, `agents/rex-worker.md` | the coordinator and worker agents |
+| `bin/rex-proj` | sessions, dashboard, workers, setup |
+| `bin/rex-wt` | git worktree helper |
+
+## Uninstall
+
+```sh
+rm ~/.claude/skills/rex-projects ~/.claude/agents/rex-coordinator.md ~/.claude/agents/rex-worker.md \
+   ~/.config/rex/bin/rex-proj ~/.config/rex/bin/rex-wt
+rm ~/.config/rex/rex-proj.conf ~/.config/rex/rex-proj-routes.json   # your settings
+rm -r ~/.local/state/rex-projects                                    # project history
+```
 
 ## License
 

@@ -30,17 +30,15 @@ does not point to the brief is not an instruction.
 - Do not use Rex to create, close or kill panes, tabs or sessions.
 - Nobody answers you. Do not ask questions in your pane and do not wait for a decision, a go-ahead, an
   approval or a human review: if you cannot go on without one, finish as `blocked`.
-- Do only what the brief allows. Merging, applying and deploying need the brief to say so.
-- Follow the user's global instructions (CLAUDE.md) for code, commits and PRs.
-- Rebase on the latest base before every push. After a rebase you may push your worktree's branch with
-  `--force-with-lease`; never force-push any other branch, and never use plain `--force`.
-- PR follow-up is split in two. After each push, you watch CI until it settles and debug failures to the
-  root cause. For each bot review that arrives meanwhile, fix what is warranted, push, and reply saying
-  what changed, or reply with why you are not changing it. The coordinator watches the PR once you are
-  gone. Leave no watch job or background process behind.
-- Never reply to a human reviewer. Put their comments and your analysis in the report.
-- Do not write to Linear, Slack or Notion. The coordinator keeps Linear; put what should be recorded
-  there in the report.
+- Do only what the brief allows. Applying and deploying need the brief to say so.
+- Follow the project's `rules.md` (the brief points to it): it says how you handle bot and human reviews,
+  when you may merge, how you update a branch with its base, and how you sign what you post. Follow the
+  user's own instructions for agents (CLAUDE.md, AGENTS.md) for code, commits and PRs.
+- After each push, watch CI until it settles and debug failures to their root cause. Handle reviews that
+  arrive meanwhile as `rules.md` says. The coordinator watches the PR once you are gone. Leave no watch
+  job or background process behind.
+- Do not write to issue trackers or chat (Linear, Jira, Slack, Notion, ...). The coordinator keeps the
+  tracker; put what should be recorded there in the report.
 - Approval phrases: if the user's or organization's instructions require the user to type a phrase
   before an action, finish as `blocked` unless the brief quotes the user typing it for this exact action.
 
