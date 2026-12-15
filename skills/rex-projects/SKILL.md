@@ -11,7 +11,8 @@ user.
 - Planning, how every project starts: one tab, `coordinator - <title>`, split in two. Left, the
   rex-coordinator agent (pane and Claude session also `coordinator - <title>`), where the user
   brainstorms and plans. Right, a live dashboard that leads with what needs the user, then running
-  workers, PRs and what is next. It redraws within a second of any state change and re-reads PRs
+  workers (each with its agent, model and tab; its number in the dashboard jumps to its pane), PRs and
+  what is next. It redraws within a second of any state change and re-reads PRs
   every minute. The coordinator writes every change to the project's state before telling the user,
   and runs `rex-proj check` before ending a turn.
 - Execution, once the user tells the coordinator to start: one more tab per work stream in the same
@@ -27,7 +28,9 @@ P="$HOME/.config/rex/bin/rex-proj"
 REX=${REX_BIN:-$(command -v rex || echo "$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex")}
 ```
 
-Run `"$P" doctor` first. If it exits 1, tell the user what it reports as FAIL and stop.
+Run `"$P" doctor` first. If it exits 1, tell the user what it reports as FAIL and stop. If it reports no
+routes file, worker settings were never chosen: ask the user for the default worker agent (`claude`, `codex`,
+`opencode` or `auto`) and the auto-mode routes, write them with `"$P" setup` (`"$P" setup --help`), then go on.
 
 1. For each project, resolve:
    - `TITLE`: a short, clear name, two to four words: the Linear project's name, or the Notion doc's

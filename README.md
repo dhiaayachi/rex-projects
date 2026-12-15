@@ -7,7 +7,27 @@ Claude Code skill for running projects in Rex with a coordinator agent, a live d
 - `bin/rex-proj`: session, dashboard and worker helper
 - `bin/rex-wt`: git worktree and task-state helper
 
-Install with `./install.sh`, which symlinks these into `~/.claude` and `~/.config/rex/bin`. If the files already exist there as regular files, remove them first. Then run `~/.config/rex/bin/rex-proj doctor`.
+Install with `./install.sh`, which symlinks these into `~/.claude` and `~/.config/rex/bin`. If the files already exist there as regular files, remove them first. In a terminal it then runs `rex-proj setup`, which asks for the worker settings. Then run `~/.config/rex/bin/rex-proj doctor`.
+
+### Installing as an agent
+
+An agent that installs rex-projects runs `./install.sh` without a terminal, so nothing is asked. It then:
+
+1. Runs `~/.config/rex/bin/rex-proj doctor` to see which worker agents are installed.
+2. Asks the user for the default worker agent (`claude`, `codex`, `opencode` or `auto`) and, for a fixed agent,
+   any default model and effort. For `auto`, it shows the built-in routes and asks whether to change any difficulty.
+3. Writes the answers, for example:
+
+   ```sh
+   ~/.config/rex/bin/rex-proj setup --agent auto \
+     --route "medium=codex,gpt-5-codex,medium;claude,sonnet,medium" --route "hard=claude,opus,high"
+   ~/.config/rex/bin/rex-proj setup --agent claude --model opus --effort high
+   ```
+
+   `setup` changes only the `REX_WORKER_*` lines of `rex-proj.conf`. It writes the routes file when there is none,
+   and otherwise changes only the difficulties passed with `--route` (`--force` rewrites the file from the built-in
+   routes). `setup --yes` with no flags writes the built-in routes for the installed agents and changes nothing else.
+4. Runs `doctor` again and reports what each difficulty resolves to.
 
 Optional settings, as environment variables or `KEY=value` lines in `~/.config/rex/rex-proj.conf` (the environment wins):
 
@@ -55,5 +75,5 @@ difficulties it names:
 }
 ```
 
-`rex-proj doctor` lists the installed agents and what each difficulty resolves to. The dashboard shows each running
-worker's agent, model and effort.
+`rex-proj setup` writes these settings (see above). `rex-proj doctor` lists the installed agents and what each difficulty resolves to. The dashboard shows each running worker's agent, model, effort and tab,
+numbered: press the number in the dashboard pane to jump to that worker's pane, or `c` for the coordinator.

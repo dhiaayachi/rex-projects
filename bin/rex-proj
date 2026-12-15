@@ -5,13 +5,16 @@ import datetime
 import json
 import os
 import re
+import select
 import shlex
 import shutil
 import signal
 import subprocess
 import sys
 import threading
+import termios
 import time
+import tty
 from concurrent.futures import ThreadPoolExecutor
 
 HOME = os.path.expanduser("~")
@@ -276,6 +279,7 @@ def load_tasks(project, live=None):
             "goal": str(rec.get("goal") or ""), "linear": str(rec.get("linear") or ""),
             "name": str(rec.get("name") or (meta(project).get("names") or {}).get(tid) or ""),
             "runner": str((meta(project).get("runners") or {}).get(tid) or ""),
+            "block": (pane or {}).get("block"), "session": (pane or {}).get("session"), "tab": (pane or {}).get("tab", ""),
             "after": [after] if isinstance(after, str) else list(after),
         })
         seen.add(tid)
@@ -542,7 +546,12 @@ def stale_waiting(waiting, pr_states):
     return out
 
 
-def build(project, st, tasks, prs, pr_time, detail, moved=None):
+def jumpable(tasks):
+    """Workers with a live pane, in the dashboard's order: key N focuses the Nth."""
+    return [t for t in tasks if t["state"] in LIVE and t["block"]][:9]
+
+
+def build(project, st, tasks, prs, pr_time, detail, moved=None, keys=False):
     now, moved = time.time(), moved or {}
     hidden = ("cleaned", "cancel", "parked")
     fresh = lambda key: now - moved.get(key, 0) < 900
@@ -611,14 +620,18 @@ def build(project, st, tasks, prs, pr_time, detail, moved=None):
     width = min(30, max([len(t["name"] or t["id"]) for t in tasks] or [0]))
     if working:
         out += ["", BOLD + "WORKING" + RESET]
+        jump = {t["id"]: i for i, t in enumerate(jumpable(tasks), 1)} if keys else {}
         for t in working:
             run = "running %s" % age(now - t["since"]) if t["since"] else ""
             quiet = now - t["mtime"] if t["mtime"] else 0
             upd = ("updated %s ago" % age(quiet)) if t["mtime"] else ""
             upd = (YELLOW + upd + RESET + DIM) if quiet >= STATUS_STALE else upd
-            times = DIM + " · ".join(p for p in (t["runner"], run, upd) if p) + RESET
+            agent = BOLD + t["runner"] + RESET + DIM if t["runner"] else ""
+            where = ("in " + t["tab"]) if t["tab"] else ""
+            times = DIM + " · ".join(p for p in (agent, where, run, upd) if p) + RESET
             note = DIM + t["note"] + RESET if detail and t["note"] else ""
-            out.append(" %s●%s %-*s  %s%s" % (CYAN, RESET, width, t["name"] or t["id"], times, new(t["id"])))
+            key = (YELLOW + "%d" % jump[t["id"]] + RESET) if t["id"] in jump else (" " if jump else "")
+            out.append(" %s%s●%s %-*s  %s%s" % (key + " " if key else "", CYAN, RESET, width, t["name"] or t["id"], times, new(t["id"])))
             if note:
                 out.append("   " + note)
 
@@ -668,17 +681,19 @@ def build(project, st, tasks, prs, pr_time, detail, moved=None):
     events = tail(sdir(project, "events.log"), (0, 2, 3)[detail])
     if events:
         out += ["", BOLD + "RECENT" + RESET] + [" " + DIM + event_line(e, now) + RESET for e in events]
+    if keys:
+        out += ["", DIM + ("1-%d jump to a worker's pane · " % len(jump) if working and jump else "") + "c coordinator" + RESET]
     return out
 
 
-def render(project, st, tasks, prs, pr_time, fit, moved=None):
+def render(project, st, tasks, prs, pr_time, fit, moved=None, keys=False):
     if not fit:
         return "\n".join(build(project, st, tasks, prs, pr_time, 2, moved))
     size = shutil.get_terminal_size((100, 40))
     if meta(project).get("dash_columns") != size.columns:
         save_meta(project, dash_columns=size.columns)
     for detail in (2, 1, 0):
-        lines = build(project, st, tasks, prs, pr_time, detail, moved)
+        lines = build(project, st, tasks, prs, pr_time, detail, moved, keys)
         if len(lines) <= size.lines - 1:
             break
     if len(lines) > size.lines - 1:
@@ -746,11 +761,18 @@ def cmd_dash(a):
     loaded, live, live_time = os.path.getmtime(SELF), None, 0
     sig, plan_sig, urls, drawn, frame = None, None, None, 0, ""
     seen, moved = {}, {}
+    keys = sys.stdin.isatty()
+    saved = termios.tcgetattr(sys.stdin) if keys else None
+    if keys:
+        tty.setcbreak(sys.stdin)
+    tasks = []
     sys.stdout.write("\033[?1049h\033[?25l")
     try:
         while True:
             try:
                 if os.path.getmtime(SELF) != loaded:
+                    if saved:
+                        termios.tcsetattr(sys.stdin, termios.TCSADRAIN, saved)
                     os.execv(SELF, [SELF] + sys.argv[1:])
             except OSError:
                 pass
@@ -773,7 +795,7 @@ def cmd_dash(a):
                         plan_sig = new_sig[0]
                     track_moves(tasks, prs, seen, moved, now)
                     sig, drawn = new_sig, now
-                    out = render(project, st, tasks, prs, stamp[0], True, moved)
+                    out = render(project, st, tasks, prs, stamp[0], True, moved, keys)
                     if out != frame:
                         frame = out
                         sys.stdout.write("\033[H\033[J" + frame)
@@ -782,11 +804,29 @@ def cmd_dash(a):
                 frame = "dashboard error, retrying: %r" % (e,)
                 sys.stdout.write("\033[H\033[J" + frame)
                 sys.stdout.flush()
-            time.sleep(POLL)
+            if not keys:
+                time.sleep(POLL)
+            elif select.select([sys.stdin], [], [], POLL)[0]:
+                jump_to(project, sys.stdin.read(1), tasks)
     except KeyboardInterrupt:
         pass
     finally:
+        if saved:
+            termios.tcsetattr(sys.stdin, termios.TCSADRAIN, saved)
         sys.stdout.write("\033[?25h\033[?1049l")
+
+
+def jump_to(project, key, tasks):
+    """Focuses a worker's pane (keys 1-9) or the coordinator's (c) in the Rex app."""
+    if key.isdigit() and key != "0":
+        targets = jumpable(tasks)
+        if int(key) <= len(targets):
+            t = targets[int(key) - 1]
+            rex("focus", "-s", t["session"], t["block"], check=False)
+    elif key.lower() == "c":
+        sid, block = meta(project).get("coordinator_session"), meta(project).get("coordinator_block")
+        if sid and block:
+            rex("focus", "-s", sid, block, check=False)
 
 
 def cmd_init(a):
@@ -1099,6 +1139,99 @@ def cmd_end(a):
         print("killed the project session")
 
 
+def parse_route(text):
+    """'agent[,model[,effort]]' -> route; an empty model or effort means the agent's default."""
+    parts = [x.strip() for x in text.split(",")]
+    if parts[0] not in AGENTS or len(parts) > 3:
+        sys.exit("bad route %r: use agent[,model[,effort]] with agent one of %s" % (text, ", ".join(AGENTS)))
+    return {k: v for k, v in zip(("agent", "model", "effort"), parts) if v}
+
+
+def set_conf(values):
+    """Sets KEY=value lines in rex-proj.conf, keeping every other line."""
+    try:
+        with open(CONFIG) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        lines = []
+    todo = dict(values)
+    out = []
+    for line in lines:
+        key = line.partition("=")[0].strip()
+        if key in todo:
+            value = todo.pop(key)
+            if value is not None:
+                out.append("%s=%s" % (key, value))
+        else:
+            out.append(line)
+    out += ["%s=%s" % (k, v) for k, v in todo.items() if v is not None]
+    write_text(CONFIG, "\n".join(out) + "\n")
+
+
+def ask(question, default=""):
+    try:
+        answer = input("%s%s: " % (question, " [%s]" % default if default else "")).strip()
+    except EOFError:
+        answer = ""
+    return answer or default
+
+
+def cmd_setup(a):
+    """Writes the worker settings to rex-proj.conf and the auto-mode routes file."""
+    found = [x for x in AGENTS if agent_bin(x)]
+    if not found:
+        sys.exit("no worker agent installed: install one of %s" % ", ".join(AGENTS))
+    interactive = not a.yes and sys.stdin.isatty() and not (a.agent or a.route)
+    agent, model, effort = a.agent, a.model, a.effort
+    routes = {}
+    for item in a.route or []:
+        level, sep, rest = item.partition("=")
+        if not sep or level not in DIFFICULTIES:
+            sys.exit("bad --route %r: use <easy|medium|hard>=agent[,model[,effort]][;agent,...]" % item)
+        routes[level] = [parse_route(r) for r in rest.split(";") if r.strip()]
+    builtin = {level: [r for r in DEFAULT_ROUTES[level] if r["agent"] in found] for level in DIFFICULTIES}
+    show = lambda rs: "; ".join(",".join(r.get(k, "") for k in ("agent", "model", "effort")).rstrip(",") for r in rs)
+    if interactive:
+        print("Installed worker agents: " + ", ".join(found))
+        agent = ask("Default worker agent (%s or auto)" % ", ".join(found), "auto" if len(found) > 1 else found[0])
+        if agent != "auto":
+            model = ask("Default model (empty: the agent's default)") or None
+            effort = ask("Default effort (empty: the agent's default)") or None
+        current, error = load_routes() if os.path.exists(ROUTES_FILE) else (builtin, None)
+        current = builtin if error else current
+        print("Auto-mode routes, first installed agent wins. Format: agent,model,effort; agent,model,effort")
+        for level in DIFFICULTIES:
+            answer = ask("  %s" % level, show(current[level]))
+            routes[level] = [parse_route(r) for r in answer.split(";") if r.strip()]
+    agent = (agent or "").lower() or None
+    if agent and agent not in AGENTS + ("auto",):
+        sys.exit("unknown agent %s: use one of %s or auto" % (agent, ", ".join(AGENTS)))
+    if agent and agent != "auto" and agent not in found:
+        sys.exit("%s is not installed" % agent)
+    if agent:
+        set_conf({"REX_WORKER_AGENT": agent, "REX_WORKER_MODEL": model if agent != "auto" else None,
+                  "REX_WORKER_EFFORT": effort if agent != "auto" else None})
+        print("wrote REX_WORKER_* to " + CONFIG)
+    exists = os.path.exists(ROUTES_FILE)
+    if routes or a.force or not exists:
+        base = builtin
+        if exists and not a.force:
+            base, error = load_routes()
+            if error:
+                sys.exit(error + " (use --force to replace it)")
+        table = {level: routes.get(level) or base[level] for level in DIFFICULTIES}
+        empty = [level for level in DIFFICULTIES if not any(r["agent"] in found for r in table[level])]
+        if empty:
+            sys.exit("no installed agent for %s; routes not written" % ", ".join(empty))
+        os.makedirs(os.path.dirname(ROUTES_FILE), exist_ok=True)
+        write_json(ROUTES_FILE, table)
+        print("wrote " + ROUTES_FILE)
+    else:
+        print("kept %s (pass --route or --force to change it)" % ROUTES_FILE)
+    for level, pick in ((lv, next((r for r in load_routes()[0][lv] if agent_bin(r["agent"])), None)) for lv in DIFFICULTIES):
+        print("auto %s -> %s" % (level, runner_label(dict({"model": None, "effort": None}, **pick)) if pick else "nothing"))
+
+
 def cmd_doctor(a):
     """Checks what rex-proj, the coordinator and the workers need; exits 1 if anything is missing."""
     claude_dir = os.path.join(HOME, ".claude")
@@ -1132,6 +1265,8 @@ def cmd_doctor(a):
     elif default != "auto":
         checks.append(("REX_WORKER_AGENT=" + default, None, "use one of %s or auto" % ", ".join(AGENTS)))
     routes, error = load_routes()
+    if not os.path.exists(ROUTES_FILE):
+        print("info no routes file at %s: built-in routes in use; run rex-proj setup to choose" % ROUTES_FILE)
     checks.append(("auto routes", not error or None, error or ""))
     for level in DIFFICULTIES if not error else ():
         pick = next((r for r in routes.get(level) or [] if agent_bin(r["agent"])), None)
@@ -1291,6 +1426,15 @@ def main():
     p.add_argument("--max", type=int, default=1800)
     add("check", cmd_check, "list what makes the dashboard disagree with workers and PRs; exit 1 if any")
     add("end", cmd_end, "kill the project's session")
+    p = sub.add_parser("setup", help="write the worker agent settings and auto-mode routes; asks when run in a terminal without flags")
+    p.set_defaults(func=cmd_setup)
+    p.add_argument("--agent", help="default worker agent: claude, codex, opencode or auto")
+    p.add_argument("--model", help="default model for that agent (not used with auto)")
+    p.add_argument("--effort", help="default effort for that agent (not used with auto)")
+    p.add_argument("--route", action="append", metavar="LEVEL=AGENT[,MODEL[,EFFORT]][;...]",
+                   help="auto-mode choices for easy, medium or hard, in order; repeat per difficulty")
+    p.add_argument("--force", action="store_true", help="replace an existing routes file")
+    p.add_argument("--yes", action="store_true", help="do not ask, even in a terminal")
     sub.add_parser("doctor", help="check that rex, gh, claude, the agents and the state dir are ready").set_defaults(func=cmd_doctor)
     p = add("worker", cmd_worker, "internal: supervises the agent inside a worker pane")
     p.add_argument("task")
