@@ -728,7 +728,9 @@ def build(project, st, tasks, prs, pr_time, detail, moved=None, keys=False):
         used = dict.fromkeys(t["runner"].split(" ")[0] for t in working if t["runner"])
         legend = "  ".join(ICONS[a][0] + ICONS[a][1] + RESET + DIM + " " + a for a in used if a in ICONS)
         hint = "click a worker or press 1-%d to open its tab · " % len(jump) if jump else ""
-        out += ["", DIM + hint + "c coordinator" + ("   " + legend if legend else "") + RESET]
+        lead = ICONS.get(meta(project).get("coordinator_agent") or "claude")
+        lead = lead[0] + lead[1] + RESET + DIM + " " if lead else ""
+        out += ["", DIM + hint + "c " + lead + "coordinator" + ("   " + legend if legend else "") + RESET]
     return out
 
 
@@ -920,13 +922,13 @@ def cmd_init(a):
         sys.exit("no such repo: " + repo)
     title = a.title or project
     name = "coordinator - " + title
-    command = a.command or [
-        "claude", "--agent", "rex-coordinator", "-n", name,
-        "PROJECT=%s TITLE=%s REPO=%s BASE=%s. Goal: %s" % (project, json.dumps(title), repo or "none", a.base, a.goal)]
+    lead = coordinator_choice(a)
+    command = a.command or agent_command("coordinator", lead, "PROJECT=%s TITLE=%s REPO=%s BASE=%s. Goal: %s" % (
+        project, json.dumps(title), repo or "none", a.base, a.goal), name)
     made = rex_json("new", title, "--window", name, "-c", repo or sdir(project), "--keep-open", "--json", "--", *command)
     sid, block = made["session_id"], made["initial_windows"][0]["block_ids"][0]
     rex("block", "rename", "-s", sid, block, name, check=False)
-    save_meta(project, title=title, coordinator_session=sid, coordinator_block=block)
+    save_meta(project, title=title, coordinator_session=sid, coordinator_block=block, coordinator_agent=lead["agent"])
     split = rex_json("split", "-s", sid, "-b", block, "--split=right", "--ratio", "40", "--label", "Dashboard",
                      "--focus=false", "--keep-open", "--json", "--", *dash)
     save_meta(project, dashboard_block=split["block_ids"][0])
@@ -1001,27 +1003,27 @@ def resolve_worker(project, a):
     sys.exit("auto: no installed agent for %s tasks; install one or edit %s" % (difficulty, ROUTES_FILE))
 
 
-def worker_rules():
-    linked = os.path.join(HOME, ".claude", "agents", "rex-worker.md")
+def agent_rules(role):
+    linked = os.path.join(HOME, ".claude", "agents", "rex-%s.md" % role)
     if os.path.exists(linked):
         return os.path.realpath(linked)
-    return os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(SELF))), "agents", "rex-worker.md")
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(SELF))), "agents", "rex-%s.md" % role)
 
 
-def worker_command(choice, brief, session_name):
-    """The agent CLI for a worker. REX_<AGENT>_ARGS adds flags before the prompt."""
-    agent, model, effort = choice["agent"], choice["model"], choice["effort"]
+def agent_command(role, choice, message, session_name):
+    """The agent CLI for a coordinator or worker. REX_<AGENT>_ARGS adds flags before the prompt."""
+    agent, model, effort = choice["agent"], choice.get("model"), choice.get("effort")
     cmd = [agent_bin(agent)]
     extra = shlex.split(os.environ.get("REX_%s_ARGS" % agent.upper(), ""))
     if agent == "claude":
-        cmd += ["--agent", "rex-worker", "-n", session_name]
+        cmd += ["--agent", "rex-" + role, "-n", session_name]
         cmd += ["--model", model] if model else []
         cmd += ["--effort", effort] if effort else []
-        return cmd + extra + ["Read your brief at %s and follow it." % brief]
+        return cmd + extra + [message]
     claude_md = os.path.join(HOME, ".claude", "CLAUDE.md")
-    prompt = ("You are a rex-worker. Your role and rules are in %s: read it first and ignore its frontmatter. %s"
-              "Then read your brief at %s and follow it." % (worker_rules(), (
-                  "Follow the user's instructions in %s where they apply. " % claude_md) if os.path.exists(claude_md) else "", brief))
+    prompt = ("You are the rex-%s. Your role and rules are in %s: read it first and ignore its frontmatter. %s%s"
+              % (role, agent_rules(role), ("Follow the user's instructions in %s where they apply. " % claude_md)
+                 if os.path.exists(claude_md) else "", message))
     if agent == "codex":
         cmd += ["-m", model] if model else []
         cmd += ["-c", 'model_reasoning_effort="%s"' % effort] if effort else []
@@ -1032,6 +1034,22 @@ def worker_command(choice, brief, session_name):
         print("opencode: effort %s ignored, it needs a model (provider/model#variant)" % effort, file=sys.stderr)
         choice["effort"] = None
     return cmd + extra + ["--prompt", prompt]
+
+
+def worker_command(choice, brief, session_name):
+    return agent_command("worker", choice, "Read your brief at %s and follow it." % brief, session_name)
+
+
+def coordinator_choice(a):
+    """The coordinator's agent, model and effort: init flags, then REX_COORDINATOR_*, then claude."""
+    agent = (a.coordinator or os.environ.get("REX_COORDINATOR_AGENT") or "claude").strip().lower()
+    if agent not in AGENTS:
+        sys.exit("unknown coordinator agent %s: use one of %s" % (agent, ", ".join(AGENTS)))
+    if not agent_bin(agent):
+        sys.exit("%s is not installed: put it on PATH or set REX_%s_BIN" % (agent, agent.upper()))
+    same = not a.coordinator or a.coordinator == os.environ.get("REX_COORDINATOR_AGENT")
+    return {"agent": agent, "model": a.coordinator_model or (os.environ.get("REX_COORDINATOR_MODEL") if same else None),
+            "effort": a.coordinator_effort or (os.environ.get("REX_COORDINATOR_EFFORT") if same else None)}
 
 
 def runner_label(choice):
@@ -1294,7 +1312,7 @@ def cmd_setup(a):
     found = [x for x in AGENTS if agent_bin(x)]
     if not found:
         sys.exit("no worker agent installed: install one of %s" % ", ".join(AGENTS))
-    interactive = not a.yes and sys.stdin.isatty() and not (a.agent or a.route or a.rule)
+    interactive = not a.yes and sys.stdin.isatty() and not (a.agent or a.route or a.rule or a.coordinator)
     agent, model, effort = a.agent, a.model, a.effort
     routes = {}
     for item in a.route or []:
@@ -1304,8 +1322,11 @@ def cmd_setup(a):
         routes[level] = [parse_route(r) for r in rest.split(";") if r.strip()]
     builtin = {level: [r for r in DEFAULT_ROUTES[level] if r["agent"] in found] for level in DIFFICULTIES}
     show = lambda rs: "; ".join(",".join(r.get(k, "") for k in ("agent", "model", "effort")).rstrip(",") for r in rs)
+    lead = (a.coordinator or "").lower() or None
     if interactive:
-        print("Installed worker agents: " + ", ".join(found))
+        print("Installed agents: " + ", ".join(found))
+        lead = ask("Coordinator agent, plans with you and runs the workers (%s)" % ", ".join(found),
+                   os.environ.get("REX_COORDINATOR_AGENT") or ("claude" if "claude" in found else found[0])).lower()
         agent = ask("Default worker agent (%s or auto)" % ", ".join(found), "auto" if len(found) > 1 else found[0])
         if agent != "auto":
             model = ask("Default model (empty: the agent's default)") or None
@@ -1336,6 +1357,11 @@ def cmd_setup(a):
         set_conf({"REX_POLICY_" + k.upper(): v for k, v in rules.items()})
         os.environ.update({"REX_POLICY_" + k.upper(): v for k, v in rules.items()})
         print("wrote REX_POLICY_* to " + CONFIG)
+    if lead:
+        if lead not in found:
+            sys.exit("coordinator agent %s is not installed; use one of %s" % (lead, ", ".join(found)))
+        set_conf({"REX_COORDINATOR_AGENT": lead})
+        print("wrote REX_COORDINATOR_AGENT to " + CONFIG)
     agent = (agent or "").lower() or None
     if agent and agent not in AGENTS + ("auto",):
         sys.exit("unknown agent %s: use one of %s or auto" % (agent, ", ".join(AGENTS)))
@@ -1371,13 +1397,11 @@ def cmd_doctor(a):
     checks = [
         ("rex", REX, "put rex on PATH or set REX_BIN"),
         ("gh", GH, "install the GitHub CLI or set GH_BIN"),
-        ("claude", shutil.which("claude"), "install Claude Code"),
         ("git", shutil.which("git"), "install git"),
         ("rex-wt", os.access(os.path.join(os.path.dirname(SELF), "rex-wt"), os.X_OK) or None, "install.sh links it next to rex-proj"),
     ]
-    for agent in ("rex-coordinator", "rex-worker"):
-        path = os.path.join(claude_dir, "agents", agent + ".md")
-        checks.append((agent + " agent", os.path.exists(path) or None, "run install.sh"))
+    for role in ("coordinator", "worker"):
+        checks.append(("rex-%s agent" % role, os.path.exists(agent_rules(role)) or None, "run install.sh"))
     checks.append(("rex-projects skill", os.path.exists(os.path.join(claude_dir, "skills", "rex-projects", "SKILL.md")) or None, "run install.sh"))
     try:
         os.makedirs(STATE_ROOT, exist_ok=True)
@@ -1391,7 +1415,10 @@ def cmd_doctor(a):
         ok = subprocess.run([GH, "auth", "status"], capture_output=True).returncode == 0
         checks.append(("gh auth", ok or None, "run gh auth login"))
     found = [x for x in AGENTS if agent_bin(x)]
-    print("info worker agents installed: %s" % (", ".join(found) or "none"))
+    print("info agents installed: %s" % (", ".join(found) or "none"))
+    lead = (os.environ.get("REX_COORDINATOR_AGENT") or "claude").lower()
+    checks.append(("coordinator agent " + lead, lead in AGENTS and agent_bin(lead) or None,
+                   "install it or change REX_COORDINATOR_AGENT (one of %s)" % ", ".join(AGENTS)))
     default = (os.environ.get("REX_WORKER_AGENT") or "claude").lower()
     if default in AGENTS:
         checks.append(("default worker agent " + default, agent_bin(default), "install it or change REX_WORKER_AGENT"))
@@ -1543,6 +1570,9 @@ def main():
     p.add_argument("--agent", help="default worker agent for the project: claude, codex, opencode or auto")
     p.add_argument("--model", help="default worker model (not used in auto mode)")
     p.add_argument("--effort", help="default worker effort (not used in auto mode)")
+    p.add_argument("--coordinator", help="coordinator agent: claude, codex or opencode (default REX_COORDINATOR_AGENT or claude)")
+    p.add_argument("--coordinator-model", help="coordinator model")
+    p.add_argument("--coordinator-effort", help="coordinator effort")
     p = add("rename", cmd_rename, "rename the sessions and the coordinator after the project")
     p.add_argument("title")
     p = add("dash", cmd_dash, "live dashboard")
@@ -1575,6 +1605,7 @@ def main():
     add("end", cmd_end, "kill the project's session")
     p = sub.add_parser("setup", help="write the worker agent settings and auto-mode routes; asks when run in a terminal without flags")
     p.set_defaults(func=cmd_setup)
+    p.add_argument("--coordinator", help="coordinator agent: claude, codex or opencode")
     p.add_argument("--agent", help="default worker agent: claude, codex, opencode or auto")
     p.add_argument("--model", help="default model for that agent (not used with auto)")
     p.add_argument("--effort", help="default effort for that agent (not used with auto)")

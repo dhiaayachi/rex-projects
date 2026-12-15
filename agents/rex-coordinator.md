@@ -193,7 +193,7 @@ they pause execution, set the phase back to `planning` and start nothing new.
   2. Find its pane: `"$P" start` printed its `session_id` and `block_id`.
   3. `rex send -s <session_id> -b <block_id> "Coordinator: your brief has a new amendment, read its ## Amendments section and follow it."`
      then `rex send-key -s <session_id> -b <block_id> enter` (always pass `-s` and `-b`: the pane is
-     in another tab). Claude Code queues it if the worker is busy.
+     in another tab). The worker's CLI queues it if the worker is busy.
   Send only amendments this way; never answer a worker's questions or approve anything in its pane.
 - Workers never wait for a person. A worker that needs a decision, a go-ahead or a human review ends its
   task as `blocked`. You take that to the user, then start a new task that carries the answer.
@@ -221,7 +221,7 @@ they pause execution, set the phase back to `planning` and start nothing new.
    plus `--agent`, `--model` and `--effort` when the task sets them. It prints the agent, model and effort
    it chose, and the dashboard shows them. It opens the stream's
    tab in this session, or splits inside it (four panes per tab, then a tab `<stream> 2`), and names
-   the pane and the worker's Claude session after `--name`.
+   the pane (and, for Claude Code, the worker's session) after `--name`.
 5. Append the event to `events.log`.
 
 ### Monitor

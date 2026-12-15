@@ -2,8 +2,9 @@
 
 Run a software project with a team of AI agents in [Rex](https://www.superlogical.com/rex), and watch it from one live dashboard.
 
-You describe a goal to Claude Code. A **coordinator** agent plans it with you, splits it into small tasks, and hands
-each task to a short-lived **worker** agent (Claude Code, Codex or opencode) in its own git worktree and Rex pane.
+You describe a goal to your coding agent. A **coordinator** agent plans it with you, splits it into small tasks, and
+hands each task to a short-lived **worker** agent in its own git worktree and Rex pane. Coordinator and workers can
+each run Claude Code, Codex or opencode.
 The dashboard shows what needs you, who is working on what, and where every PR stands.
 
 ![The project dashboard](docs/dashboard.png)
@@ -24,10 +25,10 @@ The dashboard shows what needs you, who is working on what, and where every PR s
 ## Requirements
 
 - [Rex](https://www.superlogical.com/rex) on macOS or Linux
-- [Claude Code](https://claude.com/claude-code): it runs the coordinator, and workers by default
+- At least one coding agent: [Claude Code](https://claude.com/claude-code) (the default),
+  [Codex CLI](https://github.com/openai/codex) or [opencode](https://opencode.ai)
 - [GitHub CLI](https://cli.github.com) (`gh`), logged in
 - git and Python 3
-- Optional worker agents: [Codex CLI](https://github.com/openai/codex), [opencode](https://opencode.ai)
 
 ## Install
 
@@ -38,7 +39,7 @@ cd rex-projects
 ```
 
 `install.sh` links the skill and agents into `~/.claude` and the helpers into `~/.config/rex/bin`, then asks a few
-questions: which agent runs workers, how [auto mode](#choosing-the-worker-agent) routes tasks, and the
+questions: which agent coordinates, which runs workers, how [auto mode](#choosing-the-worker-agent) routes tasks, and the
 [rules](#rules) workers follow. Press Enter to keep a default. Check the result with:
 
 ```sh
@@ -53,12 +54,12 @@ Change your answers later with `~/.config/rex/bin/rex-proj setup`.
 An agent running `./install.sh` has no terminal, so nothing is asked. It should then:
 
 1. Run `~/.config/rex/bin/rex-proj doctor` to see which worker agents are installed.
-2. Ask you for the default worker agent (`claude`, `codex`, `opencode` or `auto`), any default model and effort,
+2. Ask you for the coordinator agent (`claude`, `codex` or `opencode`), the default worker agent (`claude`, `codex`, `opencode` or `auto`), any default model and effort,
    whether to change the auto-mode routes, and each question in [Rules](#rules).
 3. Write the answers with `rex-proj setup`, for example:
 
    ```sh
-   ~/.config/rex/bin/rex-proj setup --agent auto \
+   ~/.config/rex/bin/rex-proj setup --coordinator claude --agent auto \
      --route "medium=codex,gpt-5-codex,medium;claude,sonnet,medium" \
      --rule bot_reviews=fix --rule merge=never
    ```
@@ -69,11 +70,21 @@ An agent running `./install.sh` has no terminal, so nothing is asked. It should 
 
 ## Use it
 
-In Claude Code, ask for a project:
+In Claude Code, which loads the `rex-projects` skill, ask for a project:
 
 > Start a project in Rex to add Apple Pay to checkout in ~/code/shop
 
-Claude opens a Rex session named after the project, with the coordinator and the dashboard side by side. Talk to
+With another agent, point it at the skill first:
+
+> Read ~/rex-projects/skills/rex-projects/SKILL.md, then start a project in Rex to add Apple Pay to checkout in ~/code/shop
+
+Or start it yourself:
+
+```sh
+~/.config/rex/bin/rex-proj init apple-pay --title "Apple Pay" --repo ~/code/shop --goal "Add Apple Pay to checkout"
+```
+
+A Rex session named after the project opens, with the coordinator and the dashboard side by side. Talk to
 the coordinator to plan; say "start" when the plan is right. You can also start from a Linear project, a Notion
 doc or a set of PRs, and ask the coordinator to keep Linear up to date.
 
@@ -91,6 +102,12 @@ Click a worker, or press its number, to jump to its pane; press `c` to go back t
 takes mouse clicks, so hold Option or Shift to select text in it.
 
 ## Configuration
+
+### Choosing the coordinator
+
+The coordinator runs Claude Code by default. Pick another with `rex-proj setup` (`REX_COORDINATOR_AGENT`), or for
+one project with `rex-proj init --coordinator codex` (plus `--coordinator-model` and `--coordinator-effort`). The
+dashboard shows its icon next to `c coordinator`.
 
 ### Choosing the worker agent
 
@@ -117,7 +134,7 @@ replaces the built-in one:
 
 A project can override the default (the coordinator asks while planning), and a single task can too.
 
-> Codex and opencode support is experimental: their command-line flags for model and effort have not been
+> Codex and opencode support, as coordinator or worker, is experimental: their command-line flags for model and effort have not been
 > tested against every version. If yours differ, add flags with `REX_CODEX_ARGS` / `REX_OPENCODE_ARGS`.
 
 ### Rules
@@ -149,6 +166,8 @@ Set these as environment variables or as `KEY=value` lines in `~/.config/rex/rex
 
 | Variable | Default | Effect |
 | --- | --- | --- |
+| `REX_COORDINATOR_AGENT` | `claude` | coordinator agent: `claude`, `codex` or `opencode` |
+| `REX_COORDINATOR_MODEL`, `REX_COORDINATOR_EFFORT` | agent default | coordinator model and effort |
 | `REX_WORKER_AGENT` | `claude` | default worker agent: `claude`, `codex`, `opencode` or `auto` |
 | `REX_WORKER_MODEL`, `REX_WORKER_EFFORT` | agent default | default model and effort for that agent |
 | `REX_WORKER_ROUTES` | `~/.config/rex/rex-proj-routes.json` | auto-mode routes file |
@@ -183,7 +202,7 @@ Run `rex-proj --help` for the rest. Each project keeps its plan, briefs, reports
 
 | Path | What it is |
 | --- | --- |
-| `skills/rex-projects/SKILL.md` | the Claude Code skill that starts a project |
+| `skills/rex-projects/SKILL.md` | the skill that starts a project (loaded by Claude Code; other agents can read it) |
 | `agents/rex-coordinator.md`, `agents/rex-worker.md` | the coordinator and worker agents |
 | `bin/rex-proj` | sessions, dashboard, workers, setup |
 | `bin/rex-wt` | git worktree helper |
