@@ -5,12 +5,16 @@ import datetime
 import json
 import os
 import re
+import select
+import shlex
 import shutil
 import signal
 import subprocess
 import sys
 import threading
+import termios
 import time
+import tty
 from concurrent.futures import ThreadPoolExecutor
 
 HOME = os.path.expanduser("~")
@@ -38,6 +42,19 @@ def find_tool(env, name, fallbacks=()):
 REX = find_tool("REX_BIN", "rex", [REX_MAC_APP])
 GH = find_tool("GH_BIN", "gh", ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"])
 SELF = os.path.abspath(__file__)
+
+AGENTS = ("claude", "codex", "opencode")
+DIFFICULTIES = ("easy", "medium", "hard")
+BUDGET = int(os.environ.get("REX_WORKER_BUDGET_MINUTES") or 60)
+HARD_FACTOR = float(os.environ.get("REX_WORKER_HARD_FACTOR") or 3)
+BRIEF_SECTIONS = (("Goal", r"Goal"), ("Done when", r"Done(?: when)?"))
+ICONS = {"claude": ("\033[38;5;209m", "✻"), "codex": ("\033[97m", "◎"), "opencode": ("\033[38;5;111m", "▣")}
+ROUTES_FILE = os.environ.get("REX_WORKER_ROUTES", os.path.join(HOME, ".config/rex/rex-proj-routes.json"))
+DEFAULT_ROUTES = {
+    "easy": [{"agent": "claude", "model": "haiku", "effort": "low"}, {"agent": "codex", "effort": "low"}, {"agent": "opencode"}],
+    "medium": [{"agent": "claude", "model": "sonnet", "effort": "medium"}, {"agent": "codex", "effort": "medium"}, {"agent": "opencode"}],
+    "hard": [{"agent": "claude", "model": "opus", "effort": "high"}, {"agent": "codex", "effort": "high"}, {"agent": "opencode"}],
+}
 
 LIVE = ("starting", "working")
 TERMINAL = ("done", "blocked", "failed")
@@ -265,6 +282,9 @@ def load_tasks(project, live=None):
             "prs": [u for u in dict.fromkeys(prs) if isinstance(u, str) and PR_RE.search(u)],
             "goal": str(rec.get("goal") or ""), "linear": str(rec.get("linear") or ""),
             "name": str(rec.get("name") or (meta(project).get("names") or {}).get(tid) or ""),
+            "runner": str((meta(project).get("runners") or {}).get(tid) or ""),
+            "budget": (meta(project).get("budgets") or {}).get(tid),
+            "block": (pane or {}).get("block"), "session": (pane or {}).get("session"), "tab": (pane or {}).get("tab", ""),
             "after": [after] if isinstance(after, str) else list(after),
         })
         seen.add(tid)
@@ -531,8 +551,17 @@ def stale_waiting(waiting, pr_states):
     return out
 
 
-def build(project, st, tasks, prs, pr_time, detail, moved=None):
+CLICKS = {}
+
+
+def jumpable(tasks):
+    """Workers with a live pane, in the dashboard's order: key N focuses the Nth."""
+    return [t for t in tasks if t["state"] in LIVE and t["block"]][:9]
+
+
+def build(project, st, tasks, prs, pr_time, detail, moved=None, keys=False):
     now, moved = time.time(), moved or {}
+    CLICKS.clear()
     hidden = ("cleaned", "cancel", "parked")
     fresh = lambda key: now - moved.get(key, 0) < 900
     new = lambda key: CYAN + " ←" + RESET if fresh(key) else ""
@@ -598,16 +627,24 @@ def build(project, st, tasks, prs, pr_time, detail, moved=None):
     out = head + out
 
     width = min(30, max([len(t["name"] or t["id"]) for t in tasks] or [0]))
+    jump = {t["id"]: i for i, t in enumerate(jumpable(tasks), 1)} if keys else {}
     if working:
         out += ["", BOLD + "WORKING" + RESET]
         for t in working:
             run = "running %s" % age(now - t["since"]) if t["since"] else ""
+            if run and t["budget"] and now - t["since"] > t["budget"] * 60:
+                run = YELLOW + run + " (budget %dm)" % t["budget"] + RESET + DIM
             quiet = now - t["mtime"] if t["mtime"] else 0
             upd = ("updated %s ago" % age(quiet)) if t["mtime"] else ""
             upd = (YELLOW + upd + RESET + DIM) if quiet >= STATUS_STALE else upd
-            times = DIM + " · ".join(p for p in (run, upd) if p) + RESET
+            color, icon = ICONS.get(t["runner"].split(" ")[0], (CYAN, "●"))
+            where = ("in " + t["tab"]) if t["tab"] else ""
+            times = DIM + " · ".join(p for p in (where, run, upd) if p) + RESET
             note = DIM + t["note"] + RESET if detail and t["note"] else ""
-            out.append(" %s●%s %-*s  %s%s" % (CYAN, RESET, width, t["name"] or t["id"], times, new(t["id"])))
+            key = (YELLOW + "%d" % jump[t["id"]] + RESET) if t["id"] in jump else (" " if jump else "")
+            if t["id"] in jump:
+                CLICKS[len(out)] = t
+            out.append(" %s%s%s%s %-*s  %s%s" % (key + " " if key else "", color, icon, RESET, width, t["name"] or t["id"], times, new(t["id"])))
             if note:
                 out.append("   " + note)
 
@@ -657,17 +694,22 @@ def build(project, st, tasks, prs, pr_time, detail, moved=None):
     events = tail(sdir(project, "events.log"), (0, 2, 3)[detail])
     if events:
         out += ["", BOLD + "RECENT" + RESET] + [" " + DIM + event_line(e, now) + RESET for e in events]
+    if keys:
+        used = dict.fromkeys(t["runner"].split(" ")[0] for t in working if t["runner"])
+        legend = "  ".join(ICONS[a][0] + ICONS[a][1] + RESET + DIM + " " + a for a in used if a in ICONS)
+        hint = "click a worker or press 1-%d to open its tab · " % len(jump) if jump else ""
+        out += ["", DIM + hint + "c coordinator" + ("   " + legend if legend else "") + RESET]
     return out
 
 
-def render(project, st, tasks, prs, pr_time, fit, moved=None):
+def render(project, st, tasks, prs, pr_time, fit, moved=None, keys=False):
     if not fit:
         return "\n".join(build(project, st, tasks, prs, pr_time, 2, moved))
     size = shutil.get_terminal_size((100, 40))
     if meta(project).get("dash_columns") != size.columns:
         save_meta(project, dash_columns=size.columns)
     for detail in (2, 1, 0):
-        lines = build(project, st, tasks, prs, pr_time, detail, moved)
+        lines = build(project, st, tasks, prs, pr_time, detail, moved, keys)
         if len(lines) <= size.lines - 1:
             break
     if len(lines) > size.lines - 1:
@@ -735,11 +777,18 @@ def cmd_dash(a):
     loaded, live, live_time = os.path.getmtime(SELF), None, 0
     sig, plan_sig, urls, drawn, frame = None, None, None, 0, ""
     seen, moved = {}, {}
-    sys.stdout.write("\033[?1049h\033[?25l")
+    keys = sys.stdin.isatty()
+    saved = termios.tcgetattr(sys.stdin) if keys else None
+    if keys:
+        tty.setcbreak(sys.stdin)
+    tasks = []
+    sys.stdout.write("\033[?1049h\033[?25l" + ("\033[?1000h\033[?1006h" if keys else ""))
     try:
         while True:
             try:
                 if os.path.getmtime(SELF) != loaded:
+                    if saved:
+                        termios.tcsetattr(sys.stdin, termios.TCSADRAIN, saved)
                     os.execv(SELF, [SELF] + sys.argv[1:])
             except OSError:
                 pass
@@ -762,7 +811,7 @@ def cmd_dash(a):
                         plan_sig = new_sig[0]
                     track_moves(tasks, prs, seen, moved, now)
                     sig, drawn = new_sig, now
-                    out = render(project, st, tasks, prs, stamp[0], True, moved)
+                    out = render(project, st, tasks, prs, stamp[0], True, moved, keys)
                     if out != frame:
                         frame = out
                         sys.stdout.write("\033[H\033[J" + frame)
@@ -771,11 +820,43 @@ def cmd_dash(a):
                 frame = "dashboard error, retrying: %r" % (e,)
                 sys.stdout.write("\033[H\033[J" + frame)
                 sys.stdout.flush()
-            time.sleep(POLL)
+            if not keys:
+                time.sleep(POLL)
+            elif select.select([sys.stdin], [], [], POLL)[0]:
+                handle_input(project, os.read(sys.stdin.fileno(), 256).decode(errors="ignore"), tasks)
     except KeyboardInterrupt:
         pass
     finally:
-        sys.stdout.write("\033[?25h\033[?1049l")
+        if saved:
+            termios.tcsetattr(sys.stdin, termios.TCSADRAIN, saved)
+        sys.stdout.write(("\033[?1006l\033[?1000l" if keys else "") + "\033[?25h\033[?1049l")
+
+
+MOUSE_RE = re.compile(r"\033\[<(\d+);(\d+);(\d+)([Mm])")
+
+
+def handle_input(project, data, tasks):
+    """A left click on a worker's line or key 1-9 opens its tab; c opens the coordinator's."""
+    for m in MOUSE_RE.finditer(data):
+        button, row, press = int(m.group(1)), int(m.group(3)), m.group(4) == "M"
+        t = CLICKS.get(row - 1)
+        if press and button == 0 and t:
+            rex("focus", "-s", t["session"], t["block"], check=False)
+    for key in MOUSE_RE.sub("", data).replace("\033", ""):
+        jump_to(project, key, tasks)
+
+
+def jump_to(project, key, tasks):
+    """Focuses a worker's pane (keys 1-9) or the coordinator's (c) in the Rex app."""
+    if key.isdigit() and key != "0":
+        targets = jumpable(tasks)
+        if int(key) <= len(targets):
+            t = targets[int(key) - 1]
+            rex("focus", "-s", t["session"], t["block"], check=False)
+    elif key.lower() == "c":
+        sid, block = meta(project).get("coordinator_session"), meta(project).get("coordinator_block")
+        if sid and block:
+            rex("focus", "-s", sid, block, check=False)
 
 
 def cmd_init(a):
@@ -802,6 +883,8 @@ def cmd_init(a):
         return
     if not a.goal:
         sys.exit("no session for %s: pass --goal to create it" % project)
+    if a.agent and a.agent not in AGENTS + ("auto",):
+        sys.exit("unknown agent %s: use one of %s or auto" % (a.agent, ", ".join(AGENTS)))
     repo = a.repo if a.repo and a.repo != "none" else None
     if repo and not os.path.isdir(repo):
         sys.exit("no such repo: " + repo)
@@ -820,13 +903,107 @@ def cmd_init(a):
     if not os.path.exists(sdir(project, "state.json")):
         write_json(sdir(project, "state.json"), {
             "project": project, "phase": "planning", "linear_sync": False, "goal": a.goal,
-            "repo": repo or "none", "base": a.base, "waiting_on_user": [], "watch_prs": [], "streams": {}})
+            "repo": repo or "none", "base": a.base, "waiting_on_user": [], "watch_prs": [], "streams": {},
+            "worker": {k: v for k, v in (("agent", a.agent), ("model", a.model), ("effort", a.effort)) if v}})
     print(json.dumps({"session_id": sid, "coordinator_block": block, "existing": False}))
 
 
 def short_name(text, limit=40):
     text = " ".join(str(text).split())
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+def agent_bin(agent):
+    return find_tool("REX_%s_BIN" % agent.upper(), agent)
+
+
+def load_routes():
+    """Returns (routes, error): the auto-mode table, built-in unless the routes file overrides a difficulty."""
+    routes = dict(DEFAULT_ROUTES)
+    if not os.path.exists(ROUTES_FILE):
+        return routes, None
+    try:
+        with open(ROUTES_FILE) as f:
+            custom = json.load(f)
+    except (OSError, ValueError) as e:
+        return routes, "%s: %s" % (ROUTES_FILE, e)
+    if not isinstance(custom, dict):
+        return routes, "%s: expected an object keyed by difficulty" % ROUTES_FILE
+    for level, choices in custom.items():
+        if level not in DIFFICULTIES:
+            return routes, "%s: unknown difficulty %r, use one of %s" % (ROUTES_FILE, level, ", ".join(DIFFICULTIES))
+        if isinstance(choices, dict):
+            choices = [choices]
+        if not isinstance(choices, list) or not all(isinstance(c, dict) and c.get("agent") in AGENTS for c in choices):
+            return routes, "%s: %s must list objects whose agent is one of %s" % (ROUTES_FILE, level, ", ".join(AGENTS))
+        routes[level] = choices
+    return routes, None
+
+
+def resolve_worker(project, a):
+    """Picks agent, model and effort: start flags, then state.json "worker", then REX_WORKER_* settings."""
+    plan = read_json(sdir(project, "state.json"), {})
+    default = plan.get("worker") if isinstance(plan, dict) and isinstance(plan.get("worker"), dict) else {}
+    if not default.get("agent"):
+        default = {k: os.environ.get("REX_WORKER_" + k.upper()) for k in ("agent", "model", "effort")}
+    default = {k: str(v).strip().lower() if k == "agent" else str(v).strip() for k, v in default.items() if v}
+    agent = (a.agent or default.get("agent") or "claude").strip().lower()
+    # A default model or effort belongs to the default agent only.
+    inherit = agent == default.get("agent", "claude") and agent != "auto"
+    model = a.model or (default.get("model") if inherit else None)
+    effort = a.effort or (default.get("effort") if inherit else None)
+    difficulty = (a.difficulty or "medium").lower()
+    if difficulty not in DIFFICULTIES:
+        sys.exit("unknown difficulty %s: use one of %s" % (difficulty, ", ".join(DIFFICULTIES)))
+    if agent != "auto":
+        if agent not in AGENTS:
+            sys.exit("unknown agent %s: use one of %s or auto" % (agent, ", ".join(AGENTS)))
+        if not agent_bin(agent):
+            sys.exit("%s is not installed: put it on PATH or set REX_%s_BIN" % (agent, agent.upper()))
+        return {"agent": agent, "model": model, "effort": effort, "difficulty": difficulty}
+    routes, error = load_routes()
+    if error:
+        sys.exit(error)
+    for route in routes.get(difficulty) or []:
+        if agent_bin(route["agent"]):
+            return {"agent": route["agent"], "model": model or route.get("model"),
+                    "effort": effort or route.get("effort"), "difficulty": difficulty, "auto": True}
+    sys.exit("auto: no installed agent for %s tasks; install one or edit %s" % (difficulty, ROUTES_FILE))
+
+
+def worker_rules():
+    linked = os.path.join(HOME, ".claude", "agents", "rex-worker.md")
+    if os.path.exists(linked):
+        return os.path.realpath(linked)
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(SELF))), "agents", "rex-worker.md")
+
+
+def worker_command(choice, brief, session_name):
+    """The agent CLI for a worker. REX_<AGENT>_ARGS adds flags before the prompt."""
+    agent, model, effort = choice["agent"], choice["model"], choice["effort"]
+    cmd = [agent_bin(agent)]
+    extra = shlex.split(os.environ.get("REX_%s_ARGS" % agent.upper(), ""))
+    if agent == "claude":
+        cmd += ["--agent", "rex-worker", "-n", session_name]
+        cmd += ["--model", model] if model else []
+        cmd += ["--effort", effort] if effort else []
+        return cmd + extra + ["Read your brief at %s and follow it." % brief]
+    prompt = ("You are a rex-worker. Your role and rules are in %s: read it first and ignore its frontmatter. "
+              "Follow the user's global instructions in %s where they apply. Then read your brief at %s and follow it."
+              % (worker_rules(), os.path.join(HOME, ".claude", "CLAUDE.md"), brief))
+    if agent == "codex":
+        cmd += ["-m", model] if model else []
+        cmd += ["-c", 'model_reasoning_effort="%s"' % effort] if effort else []
+        return cmd + extra + [prompt]
+    if model:
+        cmd += ["--model", model if "#" in model or not effort else "%s#%s" % (model, effort)]
+    elif effort:
+        print("opencode: effort %s ignored, it needs a model (provider/model#variant)" % effort, file=sys.stderr)
+        choice["effort"] = None
+    return cmd + extra + ["--prompt", prompt]
+
+
+def runner_label(choice):
+    return " ".join(p for p in (choice["agent"], choice.get("model"), choice.get("effort")) if p)
 
 
 def cmd_start(a):
@@ -836,6 +1013,15 @@ def cmd_start(a):
         sys.exit("no brief at " + brief)
     if os.path.exists(tfile(project, task, ".report.md")):
         sys.exit("task %s already has a report: give follow-up work a new task id" % task)
+    if task in (meta(project).get("started") or []):
+        sys.exit("task %s already had a worker: task ids are used once, give the retry a new id (%s-2)" % (task, task))
+    with open(brief) as f:
+        text = f.read()
+    for section, pattern in BRIEF_SECTIONS:
+        m = re.search(r"^##\s+%s\s*:?\s*$(.*?)(?=^##\s|\Z)" % pattern, text, re.M | re.S | re.I)
+        if not m or not m.group(1).strip():
+            sys.exit("brief %s has no '## %s' section: a worker needs one clear goal and checkable done criteria" % (brief, section))
+    budget = a.budget or BUDGET
     if not os.path.isdir(cwd):
         sys.exit("no such directory: " + cwd)
     plan = read_json(sdir(project, "state.json"), {})
@@ -851,15 +1037,18 @@ def cmd_start(a):
     if task in (live_workers(project) or {}):
         sys.exit("task %s already has a live worker" % task)
     name = short_name(a.name)
-    agent = a.command or ["claude", "--agent", "rex-worker", "-n", "%s: %s" % (title_of(project), name),
-                          "Read your brief at %s and follow it." % brief]
-    command = [SELF, "worker", project, task, "--"] + agent
+    choice = resolve_worker(project, a)
+    agent = a.command or worker_command(choice, brief, "%s: %s" % (title_of(project), name))
+    limit = int(budget * HARD_FACTOR * 60) if HARD_FACTOR > 0 else 0
+    command = [SELF, "worker", project, task, "--limit", str(limit), "--"] + agent
     ensure_baseline(project)
     write_text(tfile(project, task, ".status"), "STATE: starting\n")
     m = meta(project)
     save_meta(project, started=sorted(set(m.get("started") or []) | {task}),
               names=dict(m.get("names") or {}, **{task: name}),
-              started_at=dict(m.get("started_at") or {}, **{task: time.time()}))
+              started_at=dict(m.get("started_at") or {}, **{task: time.time()}),
+              runners=dict(m.get("runners") or {}, **{task: runner_label(choice)}),
+              budgets=dict(m.get("budgets") or {}, **{task: budget}))
     wins = windows(sid) or []
     tabs = [w for w in wins if w["label"] == stream or re.fullmatch(re.escape(stream) + r" \d+", w["label"])]
     room = [w for w in tabs if w["blocks"] and len(w["blocks"]) < MAX_PANES]
@@ -878,7 +1067,8 @@ def cmd_start(a):
         block = made["block_ids"][0]
     rex("block", "rename", "-s", sid, block, name, check=False)
     save_meta(project, panes=dict(meta(project).get("panes") or {}, **{task: block}))
-    print(json.dumps({"task": task, "name": name, "session_id": sid, "block_id": block}))
+    print(json.dumps(dict({"task": task, "name": name, "session_id": sid, "block_id": block, "budget_minutes": budget,
+                           "hard_limit_minutes": limit // 60}, **choice)))
 
 
 def stop(child):
@@ -903,11 +1093,15 @@ def cmd_worker(a):
         child = subprocess.Popen(a.command, preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
     except OSError as e:
         child, reason = None, "could not start %s: %s" % (a.command[0], e)
-    since = None
+    since, began = None, time.time()
     while child:
         try:
             code = child.wait(timeout=5)
         except subprocess.TimeoutExpired:
+            if a.limit and time.time() - began >= a.limit and not final():
+                stop(child)
+                reason = "stopped at its %d-minute limit: the task was too big for one worker; worktree kept" % (a.limit // 60)
+                break
             since = (since or time.time()) if final() else None
             waited = time.time() - since if since else 0
             if waited >= (20 if os.path.exists(report) else 120):
@@ -991,6 +1185,99 @@ def cmd_end(a):
         print("killed the project session")
 
 
+def parse_route(text):
+    """'agent[,model[,effort]]' -> route; an empty model or effort means the agent's default."""
+    parts = [x.strip() for x in text.split(",")]
+    if parts[0] not in AGENTS or len(parts) > 3:
+        sys.exit("bad route %r: use agent[,model[,effort]] with agent one of %s" % (text, ", ".join(AGENTS)))
+    return {k: v for k, v in zip(("agent", "model", "effort"), parts) if v}
+
+
+def set_conf(values):
+    """Sets KEY=value lines in rex-proj.conf, keeping every other line."""
+    try:
+        with open(CONFIG) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        lines = []
+    todo = dict(values)
+    out = []
+    for line in lines:
+        key = line.partition("=")[0].strip()
+        if key in todo:
+            value = todo.pop(key)
+            if value is not None:
+                out.append("%s=%s" % (key, value))
+        else:
+            out.append(line)
+    out += ["%s=%s" % (k, v) for k, v in todo.items() if v is not None]
+    write_text(CONFIG, "\n".join(out) + "\n")
+
+
+def ask(question, default=""):
+    try:
+        answer = input("%s%s: " % (question, " [%s]" % default if default else "")).strip()
+    except EOFError:
+        answer = ""
+    return answer or default
+
+
+def cmd_setup(a):
+    """Writes the worker settings to rex-proj.conf and the auto-mode routes file."""
+    found = [x for x in AGENTS if agent_bin(x)]
+    if not found:
+        sys.exit("no worker agent installed: install one of %s" % ", ".join(AGENTS))
+    interactive = not a.yes and sys.stdin.isatty() and not (a.agent or a.route)
+    agent, model, effort = a.agent, a.model, a.effort
+    routes = {}
+    for item in a.route or []:
+        level, sep, rest = item.partition("=")
+        if not sep or level not in DIFFICULTIES:
+            sys.exit("bad --route %r: use <easy|medium|hard>=agent[,model[,effort]][;agent,...]" % item)
+        routes[level] = [parse_route(r) for r in rest.split(";") if r.strip()]
+    builtin = {level: [r for r in DEFAULT_ROUTES[level] if r["agent"] in found] for level in DIFFICULTIES}
+    show = lambda rs: "; ".join(",".join(r.get(k, "") for k in ("agent", "model", "effort")).rstrip(",") for r in rs)
+    if interactive:
+        print("Installed worker agents: " + ", ".join(found))
+        agent = ask("Default worker agent (%s or auto)" % ", ".join(found), "auto" if len(found) > 1 else found[0])
+        if agent != "auto":
+            model = ask("Default model (empty: the agent's default)") or None
+            effort = ask("Default effort (empty: the agent's default)") or None
+        current, error = load_routes() if os.path.exists(ROUTES_FILE) else (builtin, None)
+        current = builtin if error else current
+        print("Auto-mode routes, first installed agent wins. Format: agent,model,effort; agent,model,effort")
+        for level in DIFFICULTIES:
+            answer = ask("  %s" % level, show(current[level]))
+            routes[level] = [parse_route(r) for r in answer.split(";") if r.strip()]
+    agent = (agent or "").lower() or None
+    if agent and agent not in AGENTS + ("auto",):
+        sys.exit("unknown agent %s: use one of %s or auto" % (agent, ", ".join(AGENTS)))
+    if agent and agent != "auto" and agent not in found:
+        sys.exit("%s is not installed" % agent)
+    if agent:
+        set_conf({"REX_WORKER_AGENT": agent, "REX_WORKER_MODEL": model if agent != "auto" else None,
+                  "REX_WORKER_EFFORT": effort if agent != "auto" else None})
+        print("wrote REX_WORKER_* to " + CONFIG)
+    exists = os.path.exists(ROUTES_FILE)
+    if routes or a.force or not exists:
+        base = builtin
+        if exists and not a.force:
+            base, error = load_routes()
+            if error:
+                sys.exit(error + " (use --force to replace it)")
+        table = {level: routes.get(level) or base[level] for level in DIFFICULTIES}
+        empty = [level for level in DIFFICULTIES if not any(r["agent"] in found for r in table[level])]
+        if empty:
+            sys.exit("no installed agent for %s; routes not written" % ", ".join(empty))
+        os.makedirs(os.path.dirname(ROUTES_FILE), exist_ok=True)
+        write_json(ROUTES_FILE, table)
+        print("wrote " + ROUTES_FILE)
+    else:
+        print("kept %s (pass --route or --force to change it)" % ROUTES_FILE)
+    for level, pick in ((lv, next((r for r in load_routes()[0][lv] if agent_bin(r["agent"])), None)) for lv in DIFFICULTIES):
+        print("auto %s -> %s" % (level, runner_label(dict({"model": None, "effort": None}, **pick)) if pick else "nothing"))
+
+
 def cmd_doctor(a):
     """Checks what rex-proj, the coordinator and the workers need; exits 1 if anything is missing."""
     claude_dir = os.path.join(HOME, ".claude")
@@ -1016,6 +1303,21 @@ def cmd_doctor(a):
     if GH:
         ok = subprocess.run([GH, "auth", "status"], capture_output=True).returncode == 0
         checks.append(("gh auth", ok or None, "run gh auth login"))
+    found = [x for x in AGENTS if agent_bin(x)]
+    print("info worker agents installed: %s" % (", ".join(found) or "none"))
+    default = (os.environ.get("REX_WORKER_AGENT") or "claude").lower()
+    if default in AGENTS:
+        checks.append(("default worker agent " + default, agent_bin(default), "install it or change REX_WORKER_AGENT"))
+    elif default != "auto":
+        checks.append(("REX_WORKER_AGENT=" + default, None, "use one of %s or auto" % ", ".join(AGENTS)))
+    routes, error = load_routes()
+    if not os.path.exists(ROUTES_FILE):
+        print("info no routes file at %s: built-in routes in use; run rex-proj setup to choose" % ROUTES_FILE)
+    checks.append(("auto routes", not error or None, error or ""))
+    for level in DIFFICULTIES if not error else ():
+        pick = next((r for r in routes.get(level) or [] if agent_bin(r["agent"])), None)
+        checks.append(("auto %s -> %s" % (level, runner_label(dict({"model": None, "effort": None}, **pick)) if pick else "nothing"),
+                       pick and True, "install one of its agents or edit " + ROUTES_FILE))
     bad = 0
     for name, ok, fix in checks:
         print("%s %s%s" % ("ok  " if ok else "FAIL", name, "" if ok else ": " + fix))
@@ -1067,7 +1369,8 @@ def cmd_watch(a):
     path = sdir(project, ".watch.json")
     ensure_baseline(project)
     base = read_json(path, {})
-    base = {"tasks": base.get("tasks") or {}, "prs": base.get("prs") or {}, "stale": base.get("stale") or []}
+    base = {"tasks": base.get("tasks") or {}, "prs": base.get("prs") or {}, "stale": base.get("stale") or [],
+            "long": base.get("long") or []}
     start, last_pr = time.time(), 0
     while True:
         st, tasks = load_tasks(project, live_workers(project))
@@ -1090,6 +1393,12 @@ def cmd_watch(a):
                 lines.append("  no report file")
             lines += ["  " + line[:400] for line in tail(tfile(project, tid, ".status"), 12)]
             events.append("\n".join(lines))
+        long_now = []
+        for t in tasks:
+            if t["state"] in LIVE and t["since"] and t["budget"] and time.time() - t["since"] > t["budget"] * 60:
+                long_now.append(t["id"])
+                if t["id"] not in base["long"]:
+                    events.append("LONG %s: running %s, over its %d-minute budget" % (t["id"], age(time.time() - t["since"]), t["budget"]))
         now_prs = dict(base["prs"])
         if time.time() - last_pr >= a.pr_interval:
             busy = {u for t in tasks if t["state"] in LIVE for u in t["prs"]}
@@ -1108,7 +1417,7 @@ def cmd_watch(a):
         for i, reason in stale.items():
             if waiting[i] not in base["stale"]:
                 events.append("STALE waiting_on_user line %d names %s: update or remove it\n  %s" % (i + 1, reason, waiting[i]))
-        base = {"tasks": now_tasks, "prs": now_prs, "stale": [waiting[i] for i in stale]}
+        base = {"tasks": now_tasks, "prs": now_prs, "stale": [waiting[i] for i in stale], "long": long_now}
         write_json(path, base)
         if events:
             print("\n".join(events))
@@ -1139,6 +1448,9 @@ def main():
     p.add_argument("--base", default="default")
     p.add_argument("--goal")
     p.add_argument("--title", help="the project's short name (Linear project or Notion doc): the session's label")
+    p.add_argument("--agent", help="default worker agent for the project: claude, codex, opencode or auto")
+    p.add_argument("--model", help="default worker model (not used in auto mode)")
+    p.add_argument("--effort", help="default worker effort (not used in auto mode)")
     p = add("rename", cmd_rename, "rename the sessions and the coordinator after the project")
     p.add_argument("title")
     p = add("dash", cmd_dash, "live dashboard")
@@ -1149,6 +1461,12 @@ def main():
     p.add_argument("--stream", required=True, help="the stream's tab in the project session, a short human name")
     p.add_argument("--name", required=True, help="what the worker does, a few words: pane label and Claude session name")
     p.add_argument("--cwd", required=True, help="the task's worktree")
+    p.add_argument("--agent", help="claude, codex, opencode or auto; default: state.json worker.agent, then REX_WORKER_AGENT, then claude")
+    p.add_argument("--model", help="model for the agent, e.g. opus, gpt-5-codex, anthropic/claude-sonnet-5-5")
+    p.add_argument("--effort", help="reasoning effort: claude --effort, codex model_reasoning_effort, opencode #variant")
+    p.add_argument("--budget", type=int, help="minutes the task should take (default REX_WORKER_BUDGET_MINUTES or 60); "
+                   "watch reports LONG past it, the worker is stopped at REX_WORKER_HARD_FACTOR (3) times it")
+    p.add_argument("--difficulty", help="easy, medium or hard (default medium): picks the route in auto mode")
     p = add("kill", cmd_kill, "close a worker pane, or every worker pane with --all")
     p.add_argument("task", nargs="?")
     p.add_argument("--all", action="store_true")
@@ -1163,9 +1481,19 @@ def main():
     p.add_argument("--max", type=int, default=1800)
     add("check", cmd_check, "list what makes the dashboard disagree with workers and PRs; exit 1 if any")
     add("end", cmd_end, "kill the project's session")
+    p = sub.add_parser("setup", help="write the worker agent settings and auto-mode routes; asks when run in a terminal without flags")
+    p.set_defaults(func=cmd_setup)
+    p.add_argument("--agent", help="default worker agent: claude, codex, opencode or auto")
+    p.add_argument("--model", help="default model for that agent (not used with auto)")
+    p.add_argument("--effort", help="default effort for that agent (not used with auto)")
+    p.add_argument("--route", action="append", metavar="LEVEL=AGENT[,MODEL[,EFFORT]][;...]",
+                   help="auto-mode choices for easy, medium or hard, in order; repeat per difficulty")
+    p.add_argument("--force", action="store_true", help="replace an existing routes file")
+    p.add_argument("--yes", action="store_true", help="do not ask, even in a terminal")
     sub.add_parser("doctor", help="check that rex, gh, claude, the agents and the state dir are ready").set_defaults(func=cmd_doctor)
     p = add("worker", cmd_worker, "internal: supervises the agent inside a worker pane")
     p.add_argument("task")
+    p.add_argument("--limit", type=int, default=0, help="seconds before the agent is stopped; 0 for none")
 
     a = parser.parse_args(argv)
     a.command = command

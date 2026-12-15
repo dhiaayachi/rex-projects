@@ -11,7 +11,7 @@ user.
 - Planning, how every project starts: one tab, `coordinator - <title>`, split in two. Left, the
   rex-coordinator agent (pane and Claude session also `coordinator - <title>`), where the user
   brainstorms and plans. Right, a live dashboard that leads with what needs the user, then running
-  workers, PRs and what is next. It redraws within a second of any state change and re-reads PRs
+  workers (each with its agent's icon and tab; clicking one opens its tab), PRs and what is next. It redraws within a second of any state change and re-reads PRs
   every minute. The coordinator writes every change to the project's state before telling the user,
   and runs `rex-proj check` before ending a turn.
 - Execution, once the user tells the coordinator to start: one more tab per work stream in the same
@@ -27,7 +27,9 @@ P="$HOME/.config/rex/bin/rex-proj"
 REX=${REX_BIN:-$(command -v rex || echo "$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex")}
 ```
 
-Run `"$P" doctor` first. If it exits 1, tell the user what it reports as FAIL and stop.
+Run `"$P" doctor` first. If it exits 1, tell the user what it reports as FAIL and stop. If it reports no
+routes file, worker settings were never chosen: ask the user for the default worker agent (`claude`, `codex`,
+`opencode` or `auto`) and the auto-mode routes, write them with `"$P" setup` (`"$P" setup --help`), then go on.
 
 1. For each project, resolve:
    - `TITLE`: a short, clear name, two to four words: the Linear project's name, or the Notion doc's
@@ -37,13 +39,17 @@ Run `"$P" doctor` first. If it exits 1, tell the user what it reports as FAIL an
    - `PROJECT`: the same in short kebab-case. It keys the project's state directory and never changes.
    - `REPO`: absolute path to its git checkout, or `none` when tasks span repos or it is not known yet.
    - The goal, in the user's words or as the Linear URL, however rough, and any base branch they named.
+   - Worker agent, only if the user named one: `claude`, `codex`, `opencode` or `auto` (picks provider, model and
+     effort per task by difficulty), and any model or effort. Otherwise leave it out: the coordinator asks while
+     planning.
    Do not ask the user to refine the goal here: that is the coordinator's planning conversation.
 2. Check `"$REX" ls --json`. If the project already runs in a session under another name, ask the user
    before creating a second coordinator.
 3. Start it:
 
 ```sh
-"$P" init "$PROJECT" --title "$TITLE" --repo "$REPO" --base "<base or default>" --goal "<goal>"
+"$P" init "$PROJECT" --title "$TITLE" --repo "$REPO" --base "<base or default>" --goal "<goal>" \
+  [--agent <claude|codex|opencode|auto>] [--model <model>] [--effort <effort>]
 ```
 
    It prints `{"session_id": "...", "coordinator_block": "...", "existing": false}` after creating the
