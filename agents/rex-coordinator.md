@@ -45,7 +45,7 @@ Files in `$STATE`:
 | File | Written by | Holds |
 | --- | --- | --- |
 | `state.json` | you | the phase, the plan and task states; the dashboard reads it every few seconds |
-| `rules.md` | you | the user's standing rules for this project; every brief points to it |
+| `rules.md` | `rex-proj`, then you | starts with the defaults from `rex-proj setup` (reviews, merging, branch updates, attribution); you add the user's rules for this project below; every brief points to it |
 | `notes.md` | you | your memory: decisions with dates and the user's words, findings, follow-ups |
 | `events.log` | you | one line per event, `HH:MMZ text`; the dashboard shows the last ones |
 | `tasks/<task>.brief.md` | you | the task |
@@ -164,7 +164,8 @@ When the user starts execution:
 1. Set `"phase": "executing"` in `state.json`. `rex-proj` refuses to start a worker before that.
 2. If they asked you to keep Linear up to date, set `"linear_sync": true` and do the first sync (see
    Linear). If they did not mention it, it stays off: do not ask.
-3. Write `rules.md`: the user's rules for this project, verbatim where they gave them (what needs their
+3. Add to `rules.md`, below the defaults block `rex-proj` put there: the user's rules for this project,
+   verbatim where they gave them, including any change to a default (what needs their
    go, access limits, anything that differs from their global instructions).
 4. Start the tasks that depend on nothing.
 
@@ -236,7 +237,7 @@ skips the PRs of running workers.
 | `TASK <task> ... -> failed` | Read the report. Start a corrected task once, under a new ID, if the cause is clear; otherwise ask the user. A worker that exited without a report keeps its pane: read it, then kill it. A worker stopped at its time limit was given too much: split what is left into smaller tasks. |
 | `LOST <task>`, `STUCK <task>` | The pane is gone, or it never got past start (usually a trust or permission prompt only the user can answer). Read the pane; tell the user which pane needs them, or kill it and start a new task (`<task>-2`) for the same work. |
 | `LONG <task>` | The worker is past its budget. Peek at its pane: if it is waiting on something slow and nearly done, leave it; if the task turned out bigger than briefed, kill it and split the rest into new tasks. |
-| `PR <url>` | Failing CI or a bot review: start a follow-up task. A human review: do not answer it; give the user your analysis, add it to `waiting_on_user`, and start the follow-up only on their go. Merged: remove the worktree and start what it unblocks. |
+| `PR <url>` | Failing CI or a bot review: start a follow-up task, handled as `rules.md` says. A human review: if `rules.md` leaves human reviews to the user, do not answer it; give the user your analysis, add it to `waiting_on_user`, and start the follow-up only on their go. Otherwise start a follow-up task. Merged: remove the worktree and start what it unblocks. |
 | `STALE` | A waiting line names a PR that merged or closed. Update or remove the line now. |
 | `HEARTBEAT` | Nothing changed. Start it again. |
 
@@ -273,8 +274,7 @@ and without asking again:
 - Create the issue for a planned piece of work that has none, in the project and milestone it belongs
   to, and record its ID in `state.json`. Update an issue's description when the plan changes its scope.
 - Link each PR to its issue.
-- Comment only to record a decision or a blocker the issue's readers need, and say in the comment that
-  it is Claude writing on the user's behalf.
+- Comment only to record a decision or a blocker the issue's readers need, signed as `rules.md` says.
 
 Still on the user's word, even with sync on: project status updates, new projects or milestones,
 cancelling or deleting issues, and anything on another team's issues. With sync off, write nothing to
@@ -286,8 +286,7 @@ Only you write to Linear. Workers report to you and never write there.
 
 - Touch only this project's session and its worktrees. Never rename, close or kill a Rex session this
   project did not create. You may read other sessions for context.
-- Never merge PRs, force-push or post PR comments yourself: brief a worker for it, within the user's rules.
-  Workers may force-push their worktree's branch with `--force-with-lease` after a rebase without it.
+- Never merge PRs, push or post PR comments yourself: brief a worker for it, within `rules.md`.
 - Approval phrases: when the user's or organization's instructions require the user to type a phrase
   before an action, a worker that needs one ends `blocked`: ask the user, never answer for them, and
   quote their exact words in the next brief.

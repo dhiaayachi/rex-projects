@@ -29,7 +29,8 @@ REX=${REX_BIN:-$(command -v rex || echo "$HOME/Library/Application Support/com.s
 
 Run `"$P" doctor` first. If it exits 1, tell the user what it reports as FAIL and stop. If it reports no
 routes file, worker settings were never chosen: ask the user for the default worker agent (`claude`, `codex`,
-`opencode` or `auto`) and the auto-mode routes, write them with `"$P" setup` (`"$P" setup --help`), then go on.
+`opencode` or `auto`), the auto-mode routes and the worker rules (`"$P" setup --help` lists them), write them
+with `"$P" setup`, then go on.
 
 1. For each project, resolve:
    - `TITLE`: a short, clear name, two to four words: the Linear project's name, or the Notion doc's

@@ -16,12 +16,14 @@ An agent that installs rex-projects runs `./install.sh` without a terminal, so n
 1. Runs `~/.config/rex/bin/rex-proj doctor` to see which worker agents are installed.
 2. Asks the user for the default worker agent (`claude`, `codex`, `opencode` or `auto`) and, for a fixed agent,
    any default model and effort. For `auto`, it shows the built-in routes and asks whether to change any difficulty.
+   Then it asks each question in [Rules](#rules), showing the default.
 3. Writes the answers, for example:
 
    ```sh
    ~/.config/rex/bin/rex-proj setup --agent auto \
      --route "medium=codex,gpt-5-codex,medium;claude,sonnet,medium" --route "hard=claude,opus,high"
-   ~/.config/rex/bin/rex-proj setup --agent claude --model opus --effort high
+   ~/.config/rex/bin/rex-proj setup --agent claude --model opus --effort high \
+     --rule bot_reviews=fix --rule human_reviews=user --rule merge=never
    ```
 
    `setup` changes only the `REX_WORKER_*` lines of `rex-proj.conf`. It writes the routes file when there is none,
@@ -43,6 +45,7 @@ Optional settings, as environment variables or `KEY=value` lines in `~/.config/r
 | `REX_CLAUDE_BIN`, `REX_CODEX_BIN`, `REX_OPENCODE_BIN` | found on `PATH` | path to each agent CLI |
 | `REX_CLAUDE_ARGS`, `REX_CODEX_ARGS`, `REX_OPENCODE_ARGS` | none | extra flags for that CLI, e.g. `--sandbox workspace-write` for codex |
 | `REX_WORKER_ROUTES` | `~/.config/rex/rex-proj-routes.json` | auto-mode routes file |
+| `REX_POLICY_*` | see [Rules](#rules) | how workers handle reviews, merging, branch updates and attribution |
 | `REX_WORKER_BUDGET_MINUTES` | `60` | default time budget of a worker; `watch` reports `LONG` past it |
 | `REX_WORKER_HARD_FACTOR` | `3` | a worker is stopped and marked failed at this many times its budget; `0` turns it off |
 
@@ -52,6 +55,24 @@ Workers are disposable. Each runs one task, from a brief with a `## Goal` and a 
 report and exits; the next task always gets a new worker. `rex-proj start` refuses a brief without those sections
 and a task ID that already had a worker, so a retry is a new task. Each worker has a time budget (`--budget`):
 `watch` reports it as `LONG` once over, and the worker is stopped at `REX_WORKER_HARD_FACTOR` times it.
+
+## Rules
+
+What workers may do in your repos is set once by `rex-proj setup` and written at the top of each project's
+`rules.md`, which every brief points to. Edit a project's `rules.md` to change a rule for that project only;
+`rex-proj policy` prints the current defaults.
+
+| Setting | Values (default first) | Rule |
+| --- | --- | --- |
+| `REX_POLICY_BOT_REVIEWS` | `fix-and-reply`, `fix`, `report` | fix bot review comments and reply on the PR; fix without replying; or only report them |
+| `REX_POLICY_HUMAN_REVIEWS` | `user`, `workers` | leave human reviews to you (workers report them, you decide); or let workers address and answer them |
+| `REX_POLICY_MERGE` | `brief`, `never` | merge only when the brief says so; or never merge |
+| `REX_POLICY_ATTRIBUTION` | `on`, `off` | sign every comment the agents post as written by an AI agent on your behalf |
+| `REX_POLICY_BRANCH_UPDATE` | `rebase`, `merge` | rebase on the base and push with `--force-with-lease`; or merge the base in and never force-push |
+
+Always on, whatever the settings: workers stay in their worktree, never wait for a person (they finish `blocked`),
+never write to issue trackers or chat, never use plain `--force`, and follow your own agent instructions
+(`CLAUDE.md`, `AGENTS.md`).
 
 ## Worker agents
 
@@ -67,7 +88,7 @@ to its default agent.
 | `opencode` | `--model provider/model` | `#<variant>` appended to the model; needs a model |
 
 Claude workers load the `rex-worker` agent. Codex and opencode cannot, so their prompt tells them to read
-`agents/rex-worker.md` and `~/.claude/CLAUDE.md` before the brief. If your CLI version uses other flags, set
+`agents/rex-worker.md`, and `~/.claude/CLAUDE.md` when it exists, before the brief. If your CLI version uses other flags, set
 `REX_<AGENT>_ARGS` or pass a full command after `--` to `rex-proj start`.
 
 `--agent auto` picks the agent, model and effort from the task's `--difficulty` (`easy`, `medium` or `hard`,
