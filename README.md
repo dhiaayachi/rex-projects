@@ -43,6 +43,15 @@ Optional settings, as environment variables or `KEY=value` lines in `~/.config/r
 | `REX_CLAUDE_BIN`, `REX_CODEX_BIN`, `REX_OPENCODE_BIN` | found on `PATH` | path to each agent CLI |
 | `REX_CLAUDE_ARGS`, `REX_CODEX_ARGS`, `REX_OPENCODE_ARGS` | none | extra flags for that CLI, e.g. `--sandbox workspace-write` for codex |
 | `REX_WORKER_ROUTES` | `~/.config/rex/rex-proj-routes.json` | auto-mode routes file |
+| `REX_WORKER_BUDGET_MINUTES` | `60` | default time budget of a worker; `watch` reports `LONG` past it |
+| `REX_WORKER_HARD_FACTOR` | `3` | a worker is stopped and marked failed at this many times its budget; `0` turns it off |
+
+## Workers
+
+Workers are disposable. Each runs one task, from a brief with a `## Goal` and a `## Done when` section, writes a
+report and exits; the next task always gets a new worker. `rex-proj start` refuses a brief without those sections
+and a task ID that already had a worker, so a retry is a new task. Each worker has a time budget (`--budget`):
+`watch` reports it as `LONG` once over, and the worker is stopped at `REX_WORKER_HARD_FACTOR` times it.
 
 ## Worker agents
 

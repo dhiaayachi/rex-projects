@@ -45,6 +45,9 @@ SELF = os.path.abspath(__file__)
 
 AGENTS = ("claude", "codex", "opencode")
 DIFFICULTIES = ("easy", "medium", "hard")
+BUDGET = int(os.environ.get("REX_WORKER_BUDGET_MINUTES") or 60)
+HARD_FACTOR = float(os.environ.get("REX_WORKER_HARD_FACTOR") or 3)
+BRIEF_SECTIONS = (("Goal", r"Goal"), ("Done when", r"Done(?: when)?"))
 ICONS = {"claude": ("\033[38;5;209m", "✻"), "codex": ("\033[97m", "◎"), "opencode": ("\033[38;5;111m", "▣")}
 ROUTES_FILE = os.environ.get("REX_WORKER_ROUTES", os.path.join(HOME, ".config/rex/rex-proj-routes.json"))
 DEFAULT_ROUTES = {
@@ -280,6 +283,7 @@ def load_tasks(project, live=None):
             "goal": str(rec.get("goal") or ""), "linear": str(rec.get("linear") or ""),
             "name": str(rec.get("name") or (meta(project).get("names") or {}).get(tid) or ""),
             "runner": str((meta(project).get("runners") or {}).get(tid) or ""),
+            "budget": (meta(project).get("budgets") or {}).get(tid),
             "block": (pane or {}).get("block"), "session": (pane or {}).get("session"), "tab": (pane or {}).get("tab", ""),
             "after": [after] if isinstance(after, str) else list(after),
         })
@@ -628,6 +632,8 @@ def build(project, st, tasks, prs, pr_time, detail, moved=None, keys=False):
         out += ["", BOLD + "WORKING" + RESET]
         for t in working:
             run = "running %s" % age(now - t["since"]) if t["since"] else ""
+            if run and t["budget"] and now - t["since"] > t["budget"] * 60:
+                run = YELLOW + run + " (budget %dm)" % t["budget"] + RESET + DIM
             quiet = now - t["mtime"] if t["mtime"] else 0
             upd = ("updated %s ago" % age(quiet)) if t["mtime"] else ""
             upd = (YELLOW + upd + RESET + DIM) if quiet >= STATUS_STALE else upd
@@ -1007,6 +1013,15 @@ def cmd_start(a):
         sys.exit("no brief at " + brief)
     if os.path.exists(tfile(project, task, ".report.md")):
         sys.exit("task %s already has a report: give follow-up work a new task id" % task)
+    if task in (meta(project).get("started") or []):
+        sys.exit("task %s already had a worker: task ids are used once, give the retry a new id (%s-2)" % (task, task))
+    with open(brief) as f:
+        text = f.read()
+    for section, pattern in BRIEF_SECTIONS:
+        m = re.search(r"^##\s+%s\s*:?\s*$(.*?)(?=^##\s|\Z)" % pattern, text, re.M | re.S | re.I)
+        if not m or not m.group(1).strip():
+            sys.exit("brief %s has no '## %s' section: a worker needs one clear goal and checkable done criteria" % (brief, section))
+    budget = a.budget or BUDGET
     if not os.path.isdir(cwd):
         sys.exit("no such directory: " + cwd)
     plan = read_json(sdir(project, "state.json"), {})
@@ -1024,14 +1039,16 @@ def cmd_start(a):
     name = short_name(a.name)
     choice = resolve_worker(project, a)
     agent = a.command or worker_command(choice, brief, "%s: %s" % (title_of(project), name))
-    command = [SELF, "worker", project, task, "--"] + agent
+    limit = int(budget * HARD_FACTOR * 60) if HARD_FACTOR > 0 else 0
+    command = [SELF, "worker", project, task, "--limit", str(limit), "--"] + agent
     ensure_baseline(project)
     write_text(tfile(project, task, ".status"), "STATE: starting\n")
     m = meta(project)
     save_meta(project, started=sorted(set(m.get("started") or []) | {task}),
               names=dict(m.get("names") or {}, **{task: name}),
               started_at=dict(m.get("started_at") or {}, **{task: time.time()}),
-              runners=dict(m.get("runners") or {}, **{task: runner_label(choice)}))
+              runners=dict(m.get("runners") or {}, **{task: runner_label(choice)}),
+              budgets=dict(m.get("budgets") or {}, **{task: budget}))
     wins = windows(sid) or []
     tabs = [w for w in wins if w["label"] == stream or re.fullmatch(re.escape(stream) + r" \d+", w["label"])]
     room = [w for w in tabs if w["blocks"] and len(w["blocks"]) < MAX_PANES]
@@ -1050,7 +1067,8 @@ def cmd_start(a):
         block = made["block_ids"][0]
     rex("block", "rename", "-s", sid, block, name, check=False)
     save_meta(project, panes=dict(meta(project).get("panes") or {}, **{task: block}))
-    print(json.dumps(dict({"task": task, "name": name, "session_id": sid, "block_id": block}, **choice)))
+    print(json.dumps(dict({"task": task, "name": name, "session_id": sid, "block_id": block, "budget_minutes": budget,
+                           "hard_limit_minutes": limit // 60}, **choice)))
 
 
 def stop(child):
@@ -1075,11 +1093,15 @@ def cmd_worker(a):
         child = subprocess.Popen(a.command, preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
     except OSError as e:
         child, reason = None, "could not start %s: %s" % (a.command[0], e)
-    since = None
+    since, began = None, time.time()
     while child:
         try:
             code = child.wait(timeout=5)
         except subprocess.TimeoutExpired:
+            if a.limit and time.time() - began >= a.limit and not final():
+                stop(child)
+                reason = "stopped at its %d-minute limit: the task was too big for one worker; worktree kept" % (a.limit // 60)
+                break
             since = (since or time.time()) if final() else None
             waited = time.time() - since if since else 0
             if waited >= (20 if os.path.exists(report) else 120):
@@ -1347,7 +1369,8 @@ def cmd_watch(a):
     path = sdir(project, ".watch.json")
     ensure_baseline(project)
     base = read_json(path, {})
-    base = {"tasks": base.get("tasks") or {}, "prs": base.get("prs") or {}, "stale": base.get("stale") or []}
+    base = {"tasks": base.get("tasks") or {}, "prs": base.get("prs") or {}, "stale": base.get("stale") or [],
+            "long": base.get("long") or []}
     start, last_pr = time.time(), 0
     while True:
         st, tasks = load_tasks(project, live_workers(project))
@@ -1370,6 +1393,12 @@ def cmd_watch(a):
                 lines.append("  no report file")
             lines += ["  " + line[:400] for line in tail(tfile(project, tid, ".status"), 12)]
             events.append("\n".join(lines))
+        long_now = []
+        for t in tasks:
+            if t["state"] in LIVE and t["since"] and t["budget"] and time.time() - t["since"] > t["budget"] * 60:
+                long_now.append(t["id"])
+                if t["id"] not in base["long"]:
+                    events.append("LONG %s: running %s, over its %d-minute budget" % (t["id"], age(time.time() - t["since"]), t["budget"]))
         now_prs = dict(base["prs"])
         if time.time() - last_pr >= a.pr_interval:
             busy = {u for t in tasks if t["state"] in LIVE for u in t["prs"]}
@@ -1388,7 +1417,7 @@ def cmd_watch(a):
         for i, reason in stale.items():
             if waiting[i] not in base["stale"]:
                 events.append("STALE waiting_on_user line %d names %s: update or remove it\n  %s" % (i + 1, reason, waiting[i]))
-        base = {"tasks": now_tasks, "prs": now_prs, "stale": [waiting[i] for i in stale]}
+        base = {"tasks": now_tasks, "prs": now_prs, "stale": [waiting[i] for i in stale], "long": long_now}
         write_json(path, base)
         if events:
             print("\n".join(events))
@@ -1435,6 +1464,8 @@ def main():
     p.add_argument("--agent", help="claude, codex, opencode or auto; default: state.json worker.agent, then REX_WORKER_AGENT, then claude")
     p.add_argument("--model", help="model for the agent, e.g. opus, gpt-5-codex, anthropic/claude-sonnet-5-5")
     p.add_argument("--effort", help="reasoning effort: claude --effort, codex model_reasoning_effort, opencode #variant")
+    p.add_argument("--budget", type=int, help="minutes the task should take (default REX_WORKER_BUDGET_MINUTES or 60); "
+                   "watch reports LONG past it, the worker is stopped at REX_WORKER_HARD_FACTOR (3) times it")
     p.add_argument("--difficulty", help="easy, medium or hard (default medium): picks the route in auto mode")
     p = add("kill", cmd_kill, "close a worker pane, or every worker pane with --all")
     p.add_argument("task", nargs="?")
@@ -1462,6 +1493,7 @@ def main():
     sub.add_parser("doctor", help="check that rex, gh, claude, the agents and the state dir are ready").set_defaults(func=cmd_doctor)
     p = add("worker", cmd_worker, "internal: supervises the agent inside a worker pane")
     p.add_argument("task")
+    p.add_argument("--limit", type=int, default=0, help="seconds before the agent is stopped; 0 for none")
 
     a = parser.parse_args(argv)
     a.command = command

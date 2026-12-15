@@ -176,6 +176,15 @@ they pause execution, set the phase back to `planning` and start nothing new.
 
 - A task is one brief, one worker, one report. The worker's pane closes itself once the report is
   written. Never reuse a worker: more work on the same branch or PR is a new task with a new brief.
+- Workers are short-lived and focused: one clear goal, checkable done criteria, and a time budget
+  (`--budget`, default 60 minutes). Size tasks to fit it; split anything bigger into tasks that each end
+  on their own. Past its budget the watch reports `LONG`; at three times it the worker is stopped and
+  marked failed.
+- Task IDs are used once, retries included: `rex-proj start` refuses an ID that already had a worker.
+  A retry is a new task (`<task>-2`) with a new brief.
+- When a worker finishes, the next task always gets a new worker. Never hand a running or finished
+  worker more work, and never use an amendment to add a new goal: amendments only correct the current
+  task. New work is a new task.
 - You talk to workers through files: the brief (you to the worker) and the report (the worker to you).
   To change a running worker's task (a new instruction from the user, a corrected rule), amend it in
   place instead of killing it:
@@ -196,7 +205,9 @@ they pause execution, set the phase back to `planning` and start nothing new.
    `wt=$("$WT" create "$repo" "$branch" "$base")`. A task that changes no repo runs in `$STATE`.
    Never name a shell variable `path`: in zsh it is `PATH`, and assigning it breaks every later command.
 2. Write `$STATE/tasks/$task.brief.md`. The worker knows nothing else, so the brief stands alone:
-   - the goal, the scope, and "done when": criteria the worker can check itself
+   - `## Goal`: one goal and its scope, and `## Done when`: criteria the worker can check itself.
+     `rex-proj start` refuses a brief without both sections.
+   - its time budget, the same as `--budget`
    - repo, worktree path, branch, base, and the PR if one exists
    - what to read first: `$STATE/rules.md` and the reports of the earlier tasks it builds on
    - the user's decisions that apply, verbatim and dated
@@ -205,7 +216,7 @@ they pause execution, set the phase back to `planning` and start nothing new.
 3. Set the task to `running` in `state.json`, with `"name"`: what the worker does, in a few words a
    person understands at a glance, at most 40 characters ("Fix #123 conflict", "Apply to staging",
    "Measure p99 after cutover"). Not the task ID.
-4. `"$P" start "$PROJECT" "$task" --stream "$stream" --name "$name" --cwd "$wt" --difficulty "$difficulty"`,
+4. `"$P" start "$PROJECT" "$task" --stream "$stream" --name "$name" --cwd "$wt" --difficulty "$difficulty" --budget <minutes>`,
    plus `--agent`, `--model` and `--effort` when the task sets them. It prints the agent, model and effort
    it chose, and the dashboard shows them. It opens the stream's
    tab in this session, or splits inside it (four panes per tab, then a tab `<stream> 2`), and names
@@ -222,8 +233,9 @@ skips the PRs of running workers.
 | --- | --- |
 | `TASK <task> ... -> done` | Read the report. Check its claims: PR and CI with `gh`, worktree clean and pushed. Set the task `done`, record the PR, start the tasks this unblocks. |
 | `TASK <task> ... -> blocked` | Give the user the report's "Needs" section verbatim, with the task and PR, and add a line to `waiting_on_user`. When they answer: write a follow-up brief that quotes the answer, start it, set the blocked task `done`, remove the line. |
-| `TASK <task> ... -> failed` | Read the report. Start a corrected task once if the cause is clear; otherwise ask the user. A worker that exited without a report keeps its pane: read it, then kill it. |
-| `LOST <task>`, `STUCK <task>` | The pane is gone, or it never got past start (usually a trust or permission prompt only the user can answer). Read the pane; tell the user which pane needs them, or kill it and start the task again. |
+| `TASK <task> ... -> failed` | Read the report. Start a corrected task once, under a new ID, if the cause is clear; otherwise ask the user. A worker that exited without a report keeps its pane: read it, then kill it. A worker stopped at its time limit was given too much: split what is left into smaller tasks. |
+| `LOST <task>`, `STUCK <task>` | The pane is gone, or it never got past start (usually a trust or permission prompt only the user can answer). Read the pane; tell the user which pane needs them, or kill it and start a new task (`<task>-2`) for the same work. |
+| `LONG <task>` | The worker is past its budget. Peek at its pane: if it is waiting on something slow and nearly done, leave it; if the task turned out bigger than briefed, kill it and split the rest into new tasks. |
 | `PR <url>` | Failing CI or a bot review: start a follow-up task. A human review: do not answer it; give the user your analysis, add it to `waiting_on_user`, and start the follow-up only on their go. Merged: remove the worktree and start what it unblocks. |
 | `STALE` | A waiting line names a PR that merged or closed. Update or remove the line now. |
 | `HEARTBEAT` | Nothing changed. Start it again. |
