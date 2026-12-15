@@ -45,6 +45,7 @@ SELF = os.path.abspath(__file__)
 
 AGENTS = ("claude", "codex", "opencode")
 DIFFICULTIES = ("easy", "medium", "hard")
+ICONS = {"claude": ("\033[38;5;209m", "✻"), "codex": ("\033[97m", "◎"), "opencode": ("\033[38;5;111m", "▣")}
 ROUTES_FILE = os.environ.get("REX_WORKER_ROUTES", os.path.join(HOME, ".config/rex/rex-proj-routes.json"))
 DEFAULT_ROUTES = {
     "easy": [{"agent": "claude", "model": "haiku", "effort": "low"}, {"agent": "codex", "effort": "low"}, {"agent": "opencode"}],
@@ -546,6 +547,9 @@ def stale_waiting(waiting, pr_states):
     return out
 
 
+CLICKS = {}
+
+
 def jumpable(tasks):
     """Workers with a live pane, in the dashboard's order: key N focuses the Nth."""
     return [t for t in tasks if t["state"] in LIVE and t["block"]][:9]
@@ -553,6 +557,7 @@ def jumpable(tasks):
 
 def build(project, st, tasks, prs, pr_time, detail, moved=None, keys=False):
     now, moved = time.time(), moved or {}
+    CLICKS.clear()
     hidden = ("cleaned", "cancel", "parked")
     fresh = lambda key: now - moved.get(key, 0) < 900
     new = lambda key: CYAN + " ←" + RESET if fresh(key) else ""
@@ -626,12 +631,14 @@ def build(project, st, tasks, prs, pr_time, detail, moved=None, keys=False):
             quiet = now - t["mtime"] if t["mtime"] else 0
             upd = ("updated %s ago" % age(quiet)) if t["mtime"] else ""
             upd = (YELLOW + upd + RESET + DIM) if quiet >= STATUS_STALE else upd
-            agent = BOLD + t["runner"] + RESET + DIM if t["runner"] else ""
+            color, icon = ICONS.get(t["runner"].split(" ")[0], (CYAN, "●"))
             where = ("in " + t["tab"]) if t["tab"] else ""
-            times = DIM + " · ".join(p for p in (agent, where, run, upd) if p) + RESET
+            times = DIM + " · ".join(p for p in (where, run, upd) if p) + RESET
             note = DIM + t["note"] + RESET if detail and t["note"] else ""
             key = (YELLOW + "%d" % jump[t["id"]] + RESET) if t["id"] in jump else (" " if jump else "")
-            out.append(" %s%s●%s %-*s  %s%s" % (key + " " if key else "", CYAN, RESET, width, t["name"] or t["id"], times, new(t["id"])))
+            if t["id"] in jump:
+                CLICKS[len(out)] = t
+            out.append(" %s%s%s%s %-*s  %s%s" % (key + " " if key else "", color, icon, RESET, width, t["name"] or t["id"], times, new(t["id"])))
             if note:
                 out.append("   " + note)
 
@@ -682,7 +689,10 @@ def build(project, st, tasks, prs, pr_time, detail, moved=None, keys=False):
     if events:
         out += ["", BOLD + "RECENT" + RESET] + [" " + DIM + event_line(e, now) + RESET for e in events]
     if keys:
-        out += ["", DIM + ("1-%d jump to a worker's pane · " % len(jump) if working and jump else "") + "c coordinator" + RESET]
+        used = dict.fromkeys(t["runner"].split(" ")[0] for t in working if t["runner"])
+        legend = "  ".join(ICONS[a][0] + ICONS[a][1] + RESET + DIM + " " + a for a in used if a in ICONS)
+        hint = "click a worker or press 1-%d to open its tab · " % len(jump) if jump else ""
+        out += ["", DIM + hint + "c coordinator" + ("   " + legend if legend else "") + RESET]
     return out
 
 
@@ -766,7 +776,7 @@ def cmd_dash(a):
     if keys:
         tty.setcbreak(sys.stdin)
     tasks = []
-    sys.stdout.write("\033[?1049h\033[?25l")
+    sys.stdout.write("\033[?1049h\033[?25l" + ("\033[?1000h\033[?1006h" if keys else ""))
     try:
         while True:
             try:
@@ -807,13 +817,27 @@ def cmd_dash(a):
             if not keys:
                 time.sleep(POLL)
             elif select.select([sys.stdin], [], [], POLL)[0]:
-                jump_to(project, sys.stdin.read(1), tasks)
+                handle_input(project, os.read(sys.stdin.fileno(), 256).decode(errors="ignore"), tasks)
     except KeyboardInterrupt:
         pass
     finally:
         if saved:
             termios.tcsetattr(sys.stdin, termios.TCSADRAIN, saved)
-        sys.stdout.write("\033[?25h\033[?1049l")
+        sys.stdout.write(("\033[?1006l\033[?1000l" if keys else "") + "\033[?25h\033[?1049l")
+
+
+MOUSE_RE = re.compile(r"\033\[<(\d+);(\d+);(\d+)([Mm])")
+
+
+def handle_input(project, data, tasks):
+    """A left click on a worker's line or key 1-9 opens its tab; c opens the coordinator's."""
+    for m in MOUSE_RE.finditer(data):
+        button, row, press = int(m.group(1)), int(m.group(3)), m.group(4) == "M"
+        t = CLICKS.get(row - 1)
+        if press and button == 0 and t:
+            rex("focus", "-s", t["session"], t["block"], check=False)
+    for key in MOUSE_RE.sub("", data).replace("\033", ""):
+        jump_to(project, key, tasks)
 
 
 def jump_to(project, key, tasks):

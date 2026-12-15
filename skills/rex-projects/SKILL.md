@@ -11,8 +11,7 @@ user.
 - Planning, how every project starts: one tab, `coordinator - <title>`, split in two. Left, the
   rex-coordinator agent (pane and Claude session also `coordinator - <title>`), where the user
   brainstorms and plans. Right, a live dashboard that leads with what needs the user, then running
-  workers (each with its agent, model and tab; its number in the dashboard jumps to its pane), PRs and
-  what is next. It redraws within a second of any state change and re-reads PRs
+  workers (each with its agent's icon and tab; clicking one opens its tab), PRs and what is next. It redraws within a second of any state change and re-reads PRs
   every minute. The coordinator writes every change to the project's state before telling the user,
   and runs `rex-proj check` before ending a turn.
 - Execution, once the user tells the coordinator to start: one more tab per work stream in the same

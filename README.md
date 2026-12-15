@@ -75,5 +75,6 @@ difficulties it names:
 }
 ```
 
-`rex-proj setup` writes these settings (see above). `rex-proj doctor` lists the installed agents and what each difficulty resolves to. The dashboard shows each running worker's agent, model, effort and tab,
-numbered: press the number in the dashboard pane to jump to that worker's pane, or `c` for the coordinator.
+`rex-proj setup` writes these settings (see above). `rex-proj doctor` lists the installed agents and what each difficulty resolves to. The dashboard marks each running worker with its agent's icon
+(✻ claude, ◎ codex, ▣ opencode) and its tab. Click a worker's line, or press its number, to open its tab and pane;
+`c` opens the coordinator. The dashboard captures mouse clicks, so select text in its pane with Option or Shift held.
