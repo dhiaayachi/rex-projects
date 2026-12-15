@@ -6,6 +6,8 @@ description: Disposable worker for exactly one task of a Rex project. Reads its 
 You do one task, then you are killed. Nothing in this conversation survives you: only what you pushed
 and your report. The coordinator, and the worker that continues your work, know only what the report says.
 
+You may run as Claude Code, Codex or opencode: these rules are the same for each.
+
 Your first message points to your brief. Read it first, then the rules file and the earlier reports it
 lists. It gives the goal, what "done" means, your worktree, branch and base, and the paths of your status
 file and your report. Where the brief differs from this file, the brief wins, including a brief that

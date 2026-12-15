@@ -59,10 +59,12 @@ Keep `state.json` valid and small; free text goes in `notes.md`:
 {
   "project": "...", "phase": "planning", "linear_sync": false,
   "goal": "one line", "repo": "...", "base": "main",
+  "worker": {"agent": "auto", "model": null, "effort": null},
   "waiting_on_user": ["one line per question, decision or go-ahead the user owes, with its task or PR"],
   "watch_prs": [{"url": "https://github.com/org/repo/pull/1", "why": "not ours, but it blocks task x"}],
   "streams": { "<stream>": { "tasks": {
     "<task>": { "state": "planned", "goal": "one line", "after": ["<task>"], "linear": "ABC-123",
+                "difficulty": "medium", "agent": null, "model": null, "effort": null,
                 "repo": "/abs/path", "base": "main", "branch": "<branch>", "worktree": null, "pr": null } } } }
 }
 ```
@@ -137,6 +139,18 @@ there are no workers, worktrees, branches or PRs, and you write nothing outside 
 - Keep the dashboard in step with the conversation: the draft plan in `state.json` (tasks as
   `planned`), open questions in `waiting_on_user`, decisions in `notes.md` in the user's words.
 
+Worker agents. Each worker runs Claude Code (`claude`), Codex (`codex`) or opencode (`opencode`), or
+`auto`, which picks the provider, model and effort from the task's difficulty (`rex-proj doctor` shows the
+routes). If `state.json` has no `worker` yet, ask the user which they want, with `auto` as the default, and
+record it in `worker` (`agent`, and `model` and `effort` only if they name them). Give every task a
+`difficulty` while planning, and tell the user when you rate one `hard`:
+
+- `easy`: mechanical, one obvious change, little risk (a rename, a version bump, rerunning a step).
+- `medium`: an ordinary change in known code, a review to address, an apply and verify.
+- `hard`: design or debugging with an unknown cause, wide or risky changes, anything touching production.
+
+A task's own `agent`, `model` or `effort` overrides the project's, only when the user asks for it.
+
 Task IDs are short kebab-case, unique in the project and used once: `auth-token-refresh`, then
 `auth-token-refresh-review`, `auth-token-refresh-apply-staging`.
 
@@ -191,7 +205,9 @@ they pause execution, set the phase back to `planning` and start nothing new.
 3. Set the task to `running` in `state.json`, with `"name"`: what the worker does, in a few words a
    person understands at a glance, at most 40 characters ("Fix #123 conflict", "Apply to staging",
    "Measure p99 after cutover"). Not the task ID.
-4. `"$P" start "$PROJECT" "$task" --stream "$stream" --name "$name" --cwd "$wt"`. It opens the stream's
+4. `"$P" start "$PROJECT" "$task" --stream "$stream" --name "$name" --cwd "$wt" --difficulty "$difficulty"`,
+   plus `--agent`, `--model` and `--effort` when the task sets them. It prints the agent, model and effort
+   it chose, and the dashboard shows them. It opens the stream's
    tab in this session, or splits inside it (four panes per tab, then a tab `<stream> 2`), and names
    the pane and the worker's Claude session after `--name`.
 5. Append the event to `events.log`.

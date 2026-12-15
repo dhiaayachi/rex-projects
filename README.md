@@ -18,3 +18,42 @@ Optional settings, as environment variables or `KEY=value` lines in `~/.config/r
 | `REX_BOT_LOGINS` | none | extra comma-separated GitHub logins to treat as bots |
 | `REX_PROJECTS_STATE` | `~/.local/state/rex-projects` | project state directory |
 | `REX_WORKTREES` | `~/.rex-worktrees` | where task worktrees are created |
+| `REX_WORKER_AGENT` | `claude` | default worker agent: `claude`, `codex`, `opencode` or `auto` |
+| `REX_WORKER_MODEL`, `REX_WORKER_EFFORT` | agent default | default worker model and effort, used only with `REX_WORKER_AGENT` |
+| `REX_CLAUDE_BIN`, `REX_CODEX_BIN`, `REX_OPENCODE_BIN` | found on `PATH` | path to each agent CLI |
+| `REX_CLAUDE_ARGS`, `REX_CODEX_ARGS`, `REX_OPENCODE_ARGS` | none | extra flags for that CLI, e.g. `--sandbox workspace-write` for codex |
+| `REX_WORKER_ROUTES` | `~/.config/rex/rex-proj-routes.json` | auto-mode routes file |
+
+## Worker agents
+
+Each worker runs Claude Code, Codex or opencode. The agent, model and effort of a worker come from, in order: the
+`rex-proj start` flags (`--agent`, `--model`, `--effort`), the project's `worker` object in `state.json` (set with
+`rex-proj init --agent --model --effort`), then the `REX_WORKER_*` settings. A default model or effort applies only
+to its default agent.
+
+| Agent | Model | Effort |
+| --- | --- | --- |
+| `claude` | `--model` (`opus`, `sonnet`, `haiku` or a full name) | `--effort` (`low` to `max`) |
+| `codex` | `-m` | `-c model_reasoning_effort="<effort>"` |
+| `opencode` | `--model provider/model` | `#<variant>` appended to the model; needs a model |
+
+Claude workers load the `rex-worker` agent. Codex and opencode cannot, so their prompt tells them to read
+`agents/rex-worker.md` and `~/.claude/CLAUDE.md` before the brief. If your CLI version uses other flags, set
+`REX_<AGENT>_ARGS` or pass a full command after `--` to `rex-proj start`.
+
+`--agent auto` picks the agent, model and effort from the task's `--difficulty` (`easy`, `medium` or `hard`,
+default `medium`), which the coordinator sets for each task. Each difficulty lists choices in order, and the first
+one whose CLI is installed wins. `--model` and `--effort` still override the choice. The built-in routes use Claude
+(`haiku`/`low`, `sonnet`/`medium`, `opus`/`high`) and fall back to Codex, then opencode. A routes file replaces the
+difficulties it names:
+
+```json
+{
+  "easy": [{"agent": "opencode", "model": "openai/gpt-5-mini", "effort": "low"}],
+  "medium": [{"agent": "codex", "model": "gpt-5-codex", "effort": "medium"}, {"agent": "claude", "model": "sonnet"}],
+  "hard": [{"agent": "claude", "model": "opus", "effort": "high"}]
+}
+```
+
+`rex-proj doctor` lists the installed agents and what each difficulty resolves to. The dashboard shows each running
+worker's agent, model and effort.

@@ -37,13 +37,17 @@ Run `"$P" doctor` first. If it exits 1, tell the user what it reports as FAIL an
    - `PROJECT`: the same in short kebab-case. It keys the project's state directory and never changes.
    - `REPO`: absolute path to its git checkout, or `none` when tasks span repos or it is not known yet.
    - The goal, in the user's words or as the Linear URL, however rough, and any base branch they named.
+   - Worker agent, only if the user named one: `claude`, `codex`, `opencode` or `auto` (picks provider, model and
+     effort per task by difficulty), and any model or effort. Otherwise leave it out: the coordinator asks while
+     planning.
    Do not ask the user to refine the goal here: that is the coordinator's planning conversation.
 2. Check `"$REX" ls --json`. If the project already runs in a session under another name, ask the user
    before creating a second coordinator.
 3. Start it:
 
 ```sh
-"$P" init "$PROJECT" --title "$TITLE" --repo "$REPO" --base "<base or default>" --goal "<goal>"
+"$P" init "$PROJECT" --title "$TITLE" --repo "$REPO" --base "<base or default>" --goal "<goal>" \
+  [--agent <claude|codex|opencode|auto>] [--model <model>] [--effort <effort>]
 ```
 
    It prints `{"session_id": "...", "coordinator_block": "...", "existing": false}` after creating the
