@@ -19,6 +19,12 @@ rex.set("resume.trust.rexproj-dash", { command = { rexproj, "dash", rex.match.na
 rex.set("resume.trust.rexproj-worker", { command = { rexproj, "worker", rex.match.name, rex.match.name, "--resume" } })
 LUA
 fi
+# The Lua dashboard block, for Rex servers with Lua blocks (1.1+); older ones skip it and keep the terminal dashboard.
+ln -sf "$D/rex/rexprojects_dashboard.lua" "$(dirname "$INIT")/rexprojects_dashboard.lua"
+if ! grep -q 'module = "rexprojects_dashboard"' "$INIT" 2>/dev/null; then
+  printf '\n-- rex-projects: the Lua dashboard block, on Rex servers that have Lua blocks\n%s\n' \
+    'if rex.plugin then rex.plugin{ name = "dev.rexprojects", module = "rexprojects_dashboard" } end' >> "$INIT"
+fi
 command -v rex >/dev/null && rex config reload >/dev/null 2>&1 || true
 if [ "${1:-}" = "--no-setup" ]; then
   :

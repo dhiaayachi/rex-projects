@@ -113,6 +113,12 @@ doc or a set of PRs, and ask the coordinator to keep Linear up to date.
 Click a worker, or press its number, to jump to its pane; press `c` to go back to the coordinator. The dashboard
 takes mouse clicks, so hold Option or Shift to select text in it.
 
+On a Rex server with Lua blocks (1.1 and later), the dashboard is a Rex block instead of a terminal program. It shows
+the same sections, fits them to the pane, and adds a selection: `j`/`k` or the arrows move it over workers and PRs,
+`enter` opens the selected worker's pane or PR, `1`-`9` and `c` jump as above, `r` re-reads every PR, and `?` lists
+the keys. `install.sh` adds the block to Rex's `init.lua`; older servers skip it and keep the terminal dashboard. Set
+`REX_DASHBOARD=terminal` to always use the terminal one.
+
 ## Configuration
 
 ### Choosing the coordinator
@@ -197,7 +203,8 @@ program again when the program reported how to (Rex's
 the command. With the rules `install.sh` adds to Rex's `init.lua`:
 
 - Claude Code coordinators come back in their conversation through Rex's own hook (`rex skill setup`).
-- Dashboards come back, and each one then asks its coordinator to reconcile and restart its watch.
+- Dashboards come back (Rex restores the Lua dashboard block itself), and each one then asks its coordinator to
+  reconcile and restart its watch.
   `rex-proj wake <project>` (or `all`) does the same by hand.
 - Workers come back in their agent session and carry on with their task: Claude Code always, Codex once the worker
   has found its session. opencode workers, and Codex coordinators, come back as a shell.
@@ -221,6 +228,7 @@ Set these as environment variables or as `KEY=value` lines in `~/.config/rex/rex
 | `REX_WORKER_HARD_FACTOR` | `3` | stop a worker at this many times its budget; `0` turns it off |
 | `REX_CLAUDE_ARGS`, `REX_CODEX_ARGS`, `REX_OPENCODE_ARGS` | none | extra flags for that agent's CLI |
 | `REX_CLAUDE_BIN`, `REX_CODEX_BIN`, `REX_OPENCODE_BIN`, `REX_BIN`, `GH_BIN` | found on `PATH` | path to each tool |
+| `REX_DASHBOARD` | `auto` | `terminal` keeps the terminal dashboard on servers that have the Lua block |
 | `REX_TZ` | system timezone | local time on the dashboard, e.g. `America/Los_Angeles` |
 | `REX_BOT_LOGINS` | none | extra comma-separated GitHub logins to treat as bots |
 | `REX_PROJECTS_STATE` | `~/.local/state/rex-projects` | where project state lives (set it in the conf file: Rex panes do not inherit your shell's environment) |
@@ -253,13 +261,14 @@ Run `rex-proj --help` for the rest. Each project keeps its plan, briefs, reports
 | `agents/rex-coordinator.md`, `agents/rex-worker.md` | the coordinator and worker agents |
 | `bin/rex-proj` | sessions, dashboard, workers, setup |
 | `bin/rex-wt` | git worktree helper |
+| `rex/rexprojects_dashboard.lua` | the Lua dashboard block, linked next to Rex's `init.lua` |
 
 ## Uninstall
 
 ```sh
 rm ~/.claude/skills/rex-projects ~/.claude/agents/rex-coordinator.md ~/.claude/agents/rex-worker.md \
-   ~/.config/rex/bin/rex-proj ~/.config/rex/bin/rex-wt
-# and delete the rex-projects resume rules from Rex's init.lua
+   ~/.config/rex/bin/rex-proj ~/.config/rex/bin/rex-wt ~/.config/rex/rexprojects_dashboard.lua
+# and delete the rex-projects resume rules and dashboard plugin lines from Rex's init.lua
 rm ~/.config/rex/rex-proj.conf ~/.config/rex/rex-proj-routes.json   # your settings
 rm -r ~/.local/state/rex-projects                                    # project history
 ```
