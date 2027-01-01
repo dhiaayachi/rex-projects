@@ -114,9 +114,14 @@ Click a worker, or press its number, to jump to its pane; press `c` to go back t
 takes mouse clicks, so hold Option or Shift to select text in it.
 
 On a Rex server with Lua blocks (1.1 and later), the dashboard is a Rex block instead of a terminal program. It shows
-the same sections, fits them to the pane, and adds a selection: `j`/`k` or the arrows move it over workers and PRs,
-`enter` opens the selected worker's pane or PR, `1`-`9` and `c` jump as above, `r` re-reads every PR, and `?` lists
-the keys. `install.sh` adds the block to Rex's `init.lua`; older servers skip it and keep the terminal dashboard. Set
+the same sections, fits them to the pane, and adds a selection: `j`/`k` or the arrows move it over every item,
+`enter` opens the selected worker's pane or PR, `o` opens the selected item's PR, `1`-`9` and `c` jump as above, `r`
+re-reads every PR, and `?` lists the keys. The list scrolls to keep the selection in view.
+
+A detail pane, under the list or beside it in a wide pane, shows more about the selected item: the full text of a
+decision and any detail after ` | ` in its `dashboard.decisions.txt` line; a task's goal, status file, PRs and the end
+of its report; a PR's approvers, review state, merge state and failing checks. `J`/`K` or Page Down/Up scroll it, and
+`d` hides or shows it. `install.sh` adds the block to Rex's `init.lua`; older servers skip it and keep the terminal dashboard. Set
 `REX_DASHBOARD=terminal` to always use the terminal one.
 
 ## Configuration
