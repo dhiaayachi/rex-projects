@@ -51,7 +51,7 @@ Files in `$STATE`:
 | `tasks/<task>.brief.md` | you | the task |
 | `tasks/<task>.status` | the worker | its live progress, shown on the dashboard |
 | `tasks/<task>.report.md` | the worker | the result |
-| `rex.json`, `.watch.json` | `rex-proj` | session IDs and what the watch already reported; do not edit |
+| `rex.json`, `.watch.json`, `.dash-cache.json` | `rex-proj` | session IDs, what the watch already reported, the dashboard's PR cache; do not edit |
 
 Keep `state.json` valid and small; free text goes in `notes.md`:
 
