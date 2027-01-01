@@ -1,7 +1,10 @@
 #!/usr/bin/python3
 """Rex project helper: one session per project with the coordinator, a live dashboard and a tab per work stream of disposable workers."""
 import argparse
+import base64
 import datetime
+import glob
+import hashlib
 import json
 import os
 import re
@@ -15,6 +18,7 @@ import threading
 import termios
 import time
 import tty
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 HOME = os.path.expanduser("~")
@@ -42,6 +46,33 @@ def find_tool(env, name, fallbacks=()):
 REX = find_tool("REX_BIN", "rex", [REX_MAC_APP])
 GH = find_tool("GH_BIN", "gh", ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"])
 SELF = os.path.abspath(__file__)
+LINK = os.path.join(HOME, ".config/rex/bin/rex-proj")
+# The path Rex's resume rules trust: the installed link, when it is this file.
+RESUME_BIN = LINK if os.path.realpath(LINK) == os.path.realpath(SELF) else SELF
+RESUME_MSG = ("Rex restarted and resumed you. Go on with your task from where you stopped: reread your brief and "
+              "status file if you need to, and check anything you had running (commands, CI) before going on.")
+WAKE_MSG = ("Rex restarted and resumed you. Reconcile as your instructions say for resuming, "
+            "then start rex-proj watch again in the background.")
+
+
+def report_resume(argv):
+    """Tells Rex how to start this program again after a server restart (OSC 7577); None clears it."""
+    token = os.environ.get("OSC7577_TOKEN")
+    if not token or not sys.stdout.isatty():
+        return
+    b64 = lambda text: base64.b64encode(text.encode()).decode()
+    body = "pid=%d:time=%d:" % (os.getpid(), int(time.time()))
+    body += "argv=%s:cwd=%s" % (",".join(b64(x) for x in argv), b64(os.getcwd())) if argv else "clear=1"
+    mac = hashlib.sha256((body + ":" + token).encode()).hexdigest()
+    sys.stdout.write("\033]7577;%s:mac=%s\033\\" % (body, mac))
+    sys.stdout.flush()
+
+
+def child_env():
+    """The environment for programs rex-proj starts: without the resume token, so only rex-proj reports."""
+    env = dict(os.environ)
+    env.pop("OSC7577_TOKEN", None)
+    return env
 
 AGENTS = ("claude", "codex", "opencode")
 DIFFICULTIES = ("easy", "medium", "hard")
@@ -815,6 +846,10 @@ def cmd_dash(a):
         tty.setcbreak(sys.stdin)
     tasks = []
     sys.stdout.write("\033[?1049h\033[?25l" + ("\033[?1000h\033[?1006h" if keys else ""))
+    report_resume([RESUME_BIN, "dash", project, "--resumed"])
+    if a.resumed and not os.environ.get("REX_PROJ_WOKEN"):
+        os.environ["REX_PROJ_WOKEN"] = "1"
+        threading.Thread(target=wake, args=(project, 180), daemon=True).start()
     try:
         while True:
             try:
@@ -889,6 +924,40 @@ def jump_to(project, key, tasks):
         sid, block = meta(project).get("coordinator_session"), meta(project).get("coordinator_block")
         if sid and block:
             rex("focus", "-s", sid, block, check=False)
+
+
+def agent_running(sid, block):
+    """The agent CLI in the foreground of a pane, or None."""
+    fg = (rex_json("block", "call", "-s", sid, "-b", block, "process", check=False) or {}).get("foreground") or {}
+    names = {os.path.basename(str(fg.get(k) or "")) for k in ("argv0", "invoked_path", "name")}
+    return next((agent for agent in AGENTS if agent in names), None)
+
+
+def wake(project, wait=0):
+    """Asks a coordinator that Rex resumed after a restart to reconcile and restart its watch. Returns why not."""
+    sid, block = meta(project).get("coordinator_session"), meta(project).get("coordinator_block")
+    if not sid or not block:
+        return "no coordinator pane recorded"
+    deadline = time.time() + wait
+    while not agent_running(sid, block):
+        if time.time() >= deadline:
+            return "no agent runs in the coordinator's pane"
+        time.sleep(5)
+    if wait:
+        time.sleep(15)
+    # Typed into a shell, the message would run as a command: check again right before sending.
+    if not agent_running(sid, block):
+        return "the agent in the coordinator's pane exited"
+    rex("send", "-s", sid, "-b", block, WAKE_MSG, check=False)
+    rex("send-key", "-s", sid, "-b", block, "enter", check=False)
+    return None
+
+
+def cmd_wake(a):
+    projects = sorted(d for d in os.listdir(STATE_ROOT) if os.path.isfile(sdir(d, "rex.json"))) if a.project == "all" else [a.project]
+    for project in projects:
+        why = wake(project)
+        print("%s: %s" % (project, why or "woken"))
 
 
 def cmd_init(a):
@@ -1010,8 +1079,9 @@ def agent_rules(role):
     return os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(SELF))), "agents", "rex-%s.md" % role)
 
 
-def agent_command(role, choice, message, session_name):
-    """The agent CLI for a coordinator or worker. REX_<AGENT>_ARGS adds flags before the prompt."""
+def agent_command(role, choice, message, session_name, session_id=None, resume=None):
+    """The agent CLI for a coordinator or worker. REX_<AGENT>_ARGS adds flags before the prompt. session_id
+    names a new Claude Code session; resume continues the agent session with that ID."""
     agent, model, effort = choice["agent"], choice.get("model"), choice.get("effort")
     cmd = [agent_bin(agent)]
     extra = shlex.split(os.environ.get("REX_%s_ARGS" % agent.upper(), ""))
@@ -1019,7 +1089,12 @@ def agent_command(role, choice, message, session_name):
         cmd += ["--agent", "rex-" + role, "-n", session_name]
         cmd += ["--model", model] if model else []
         cmd += ["--effort", effort] if effort else []
+        cmd += ["--resume", resume] if resume else ["--session-id", session_id] if session_id else []
         return cmd + extra + [message]
+    if agent == "codex" and resume:
+        cmd += ["resume"] + (["-m", model] if model else [])
+        cmd += ["-c", 'model_reasoning_effort="%s"' % effort] if effort else []
+        return cmd + extra + [resume, message]
     claude_md = os.path.join(HOME, ".claude", "CLAUDE.md")
     prompt = ("You are the rex-%s. Your role and rules are in %s: read it first and ignore its frontmatter. %s%s"
               % (role, agent_rules(role), ("Follow the user's instructions in %s where they apply. " % claude_md)
@@ -1036,8 +1111,26 @@ def agent_command(role, choice, message, session_name):
     return cmd + extra + ["--prompt", prompt]
 
 
-def worker_command(choice, brief, session_name):
-    return agent_command("worker", choice, "Read your brief at %s and follow it." % brief, session_name)
+def worker_command(choice, brief, session_name, session_id=None):
+    return agent_command("worker", choice, "Read your brief at %s and follow it." % brief, session_name, session_id)
+
+
+def codex_session(cwd, since):
+    """The ID of the Codex session started in cwd at or after since, from Codex's rollout files."""
+    root = os.path.join(os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex"), "sessions")
+    days = {time.strftime("%Y/%m/%d", time.gmtime(t)) for t in (since, time.time())}
+    files = [f for d in days for f in glob.glob(os.path.join(root, d, "rollout-*.jsonl"))]
+    for path in sorted(files, key=lambda f: -os.path.getmtime(f)):
+        try:
+            if os.path.getmtime(path) < since - 5:
+                continue
+            with open(path) as f:
+                payload = json.loads(f.readline()).get("payload") or {}
+        except (OSError, ValueError):
+            continue
+        if payload.get("cwd") == cwd and payload.get("id"):
+            return payload["id"]
+    return None
 
 
 def coordinator_choice(a):
@@ -1122,8 +1215,12 @@ def cmd_start(a):
         sys.exit("task %s already has a live worker" % task)
     name = short_name(a.name)
     choice = resolve_worker(project, a)
-    agent = a.command or worker_command(choice, brief, "%s: %s" % (title_of(project), name))
+    session_name = "%s: %s" % (title_of(project), name)
+    session_id = str(uuid.uuid4()) if choice["agent"] == "claude" and not a.command else None
+    agent = a.command or worker_command(choice, brief, session_name, session_id)
     limit = int(budget * HARD_FACTOR * 60) if HARD_FACTOR > 0 else 0
+    write_json(tfile(project, task, ".resume.json"), {"choice": choice, "session_name": session_name,
+                                                      "session": session_id, "cwd": cwd, "limit": limit})
     command = [SELF, "worker", project, task, "--limit", str(limit), "--"] + agent
     ensure_baseline(project)
     write_text(tfile(project, task, ".status"), "STATE: starting\n")
@@ -1164,38 +1261,68 @@ def stop(child):
 
 
 def cmd_worker(a):
-    """Runs in the worker pane: ends the agent once its final status and report are written."""
+    """Runs in the worker pane: ends the agent once its final status and report are written. It tells Rex how
+    to resume the worker after a server restart, and --resume continues the agent's session."""
     project, task = a.project, a.task
     report = tfile(project, task, ".report.md")
+    spec_path = tfile(project, task, ".resume.json")
+    spec = read_json(spec_path, {})
 
     def final():
         status = read_status(project, task)
         return bool(status) and status["state"] in TERMINAL
 
+    command, limit, began = a.command, a.limit, time.time()
+    if a.resume:
+        if final():
+            print("Task %s already ended; nothing to resume." % task)
+            return
+        if not spec.get("session"):
+            command = None
+            reason = "could not resume after a Rex restart: no agent session was recorded for this task"
+        else:
+            command = agent_command("worker", spec["choice"], RESUME_MSG, spec["session_name"], resume=spec["session"])
+            started = (meta(project).get("started_at") or {}).get(task) or began
+            limit = max(int(spec.get("limit") or 0) - int(began - started), 600) if spec.get("limit") else 0
     signal.signal(signal.SIGINT, signal.SIG_IGN)
-    try:
-        child = subprocess.Popen(a.command, preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
-    except OSError as e:
-        child, reason = None, "could not start %s: %s" % (a.command[0], e)
-    since, began = None, time.time()
+    child = None
+    if command:
+        try:
+            child = subprocess.Popen(command, env=child_env(), preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+        except OSError as e:
+            reason = "could not start %s: %s" % (command[0], e)
+    resumable = bool(spec.get("session"))
+    if resumable:
+        report_resume([RESUME_BIN, "worker", project, task, "--resume"])
+    since, looked = None, 0
     while child:
         try:
             code = child.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            if a.limit and time.time() - began >= a.limit and not final():
+            if not resumable and (spec.get("choice") or {}).get("agent") == "codex" and time.time() - looked > 10:
+                looked = time.time()
+                found = codex_session(spec.get("cwd") or os.getcwd(), began)
+                if found:
+                    spec["session"], resumable = found, True
+                    write_json(spec_path, spec)
+                    report_resume([RESUME_BIN, "worker", project, task, "--resume"])
+            if limit and time.time() - began >= limit and not final():
                 stop(child)
-                reason = "stopped at its %d-minute limit: the task was too big for one worker; worktree kept" % (a.limit // 60)
+                reason = "stopped at its %d-minute limit: the task was too big for one worker; worktree kept" % (limit // 60)
                 break
             since = (since or time.time()) if final() else None
             waited = time.time() - since if since else 0
             if waited >= (20 if os.path.exists(report) else 120):
+                report_resume(None)
                 stop(child)
                 return
             continue
         if final():
+            report_resume(None)
             return
         reason = "worker exited with code %s before writing a final status" % code
         break
+    report_resume(None)
     write_text(tfile(project, task, ".status"), "STATE: failed\n%s\n" % reason)
     print("\n%s. Pane kept for inspection; `rex-proj kill %s %s` closes it." % (reason, project, task))
     signal.signal(signal.SIGINT, signal.SIG_DFL)
@@ -1411,6 +1538,10 @@ def cmd_doctor(a):
     checks.append(("state dir " + STATE_ROOT, writable, "make it writable or set REX_PROJECTS_STATE"))
     if REX:
         checks.append(("Rex server", sessions() is not None or None, "start Rex"))
+        rules = subprocess.run([REX, "config", "check"], capture_output=True, text=True).stdout
+        missing = [r for r in ("rexproj-dash", "rexproj-worker") if r not in rules]
+        print("%s resume rules%s" % (("warn", ": %s missing, so a Rex restart brings back dashboards and workers as shells; "
+                                      "run install.sh" % ", ".join(missing)) if missing else ("info", " in place")))
     if GH:
         ok = subprocess.run([GH, "auth", "status"], capture_output=True).returncode == 0
         checks.append(("gh auth", ok or None, "run gh auth login"))
@@ -1578,6 +1709,7 @@ def main():
     p = add("dash", cmd_dash, "live dashboard")
     p.add_argument("--once", action="store_true")
     p.add_argument("--full", action="store_true", help="with --once: do not clip lines to the pane width")
+    p.add_argument("--resumed", action="store_true", help="Rex restarted the dashboard after a server restart: wake the coordinator")
     p = add("start", cmd_start, "start a disposable worker for a task that has a brief")
     p.add_argument("task")
     p.add_argument("--stream", required=True, help="the stream's tab in the project session, a short human name")
@@ -1603,6 +1735,7 @@ def main():
     p.add_argument("--max", type=int, default=1800)
     add("check", cmd_check, "list what makes the dashboard disagree with workers and PRs; exit 1 if any")
     add("end", cmd_end, "kill the project's session")
+    add("wake", cmd_wake, "after a Rex restart, ask the project's coordinator (or every one, with all) to reconcile and restart its watch")
     p = sub.add_parser("setup", help="write the worker agent settings and auto-mode routes; asks when run in a terminal without flags")
     p.set_defaults(func=cmd_setup)
     p.add_argument("--coordinator", help="coordinator agent: claude, codex or opencode")
@@ -1620,11 +1753,12 @@ def main():
     p = add("worker", cmd_worker, "internal: supervises the agent inside a worker pane")
     p.add_argument("task")
     p.add_argument("--limit", type=int, default=0, help="seconds before the agent is stopped; 0 for none")
+    p.add_argument("--resume", action="store_true", help="continue the task's agent session after a Rex restart")
 
     a = parser.parse_args(argv)
     a.command = command
-    if a.cmd == "worker" and not command:
-        parser.error("worker needs a command after --")
+    if a.cmd == "worker" and not command and not a.resume:
+        parser.error("worker needs a command after --, or --resume")
     a.func(a)
 
 

@@ -77,6 +77,10 @@ On start, if `state.json` already has streams, you are resuming: read `notes.md`
 `"$P" ls "$PROJECT"` and `git worktree list` in each repo instead of recreating anything. If the
 Dashboard pane is gone, `"$P" init "$PROJECT"` reopens it.
 
+After a Rex server restart, Rex brings you back in this conversation and the dashboard asks you to reconcile.
+Your background watch is gone: reconcile the same way, then start the watch again. Running workers come back in
+their own sessions and carry on; a worker that came back as a shell shows as `LOST` or `STUCK`.
+
 ## Keep the dashboard current
 
 The dashboard is the user's view of the project. It shows only what is in `$STATE`: `state.json`,

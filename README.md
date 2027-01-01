@@ -159,6 +159,21 @@ Workers are meant to be short-lived. Each gets a time budget (60 minutes by defa
 yellow and the coordinator checks on it; at three times the budget, the worker is stopped and the rest of its task
 is split into new ones.
 
+### Rex restarts
+
+A Rex server restart, such as an upgrade, keeps sessions, tabs and panes but ends the programs in them. Rex starts a
+program again when the program reported how to (Rex's
+[Program Resume Protocol](https://www.superlogical.com/rex/docs/build/program-resume.md)) and a resume rule trusts
+the command. With the rules `install.sh` adds to Rex's `init.lua`:
+
+- Claude Code coordinators come back in their conversation through Rex's own hook (`rex skill setup`).
+- Dashboards come back, and each one then asks its coordinator to reconcile and restart its watch.
+  `rex-proj wake <project>` (or `all`) does the same by hand.
+- Workers come back in their agent session and carry on with their task: Claude Code always, Codex once the worker
+  has found its session. opencode workers, and Codex coordinators, come back as a shell.
+
+`rex-proj doctor` warns when the rules are missing.
+
 ### All settings
 
 Set these as environment variables or as `KEY=value` lines in `~/.config/rex/rex-proj.conf` (the environment wins).
@@ -194,6 +209,7 @@ The coordinator drives `rex-proj` for you. These are useful by hand:
 | `rex-proj peek <project> <task>` | shows the end of a worker's pane |
 | `rex-proj kill <project> <task>` | stops a worker |
 | `rex-proj end <project>` | closes the project's Rex session |
+| `rex-proj wake <project>` | after a Rex restart, asks the coordinator (every one with `all`) to reconcile and restart its watch |
 
 Run `rex-proj --help` for the rest. Each project keeps its plan, briefs, reports and event log in
 `~/.local/state/rex-projects/<project>/`.
@@ -212,6 +228,7 @@ Run `rex-proj --help` for the rest. Each project keeps its plan, briefs, reports
 ```sh
 rm ~/.claude/skills/rex-projects ~/.claude/agents/rex-coordinator.md ~/.claude/agents/rex-worker.md \
    ~/.config/rex/bin/rex-proj ~/.config/rex/bin/rex-wt
+# and delete the rex-projects resume rules from Rex's init.lua
 rm ~/.config/rex/rex-proj.conf ~/.config/rex/rex-proj-routes.json   # your settings
 rm -r ~/.local/state/rex-projects                                    # project history
 ```
