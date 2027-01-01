@@ -68,6 +68,18 @@ An agent running `./install.sh` has no terminal, so nothing is asked. It should 
 
 </details>
 
+### Upgrade
+
+```sh
+~/.config/rex/bin/rex-proj upgrade
+```
+
+It pulls this checkout (fast-forward only, and never over local changes), links what `install.sh` installs, asks
+only the setup questions added since your last setup, adds new default rules to every project's `rules.md`, and runs
+`doctor`. Running dashboards reload on their own; running coordinators and workers keep the version they started
+with. Without a terminal, as when an agent runs it, it lists the new questions with the defaults now in use: answer
+them with `rex-proj setup` flags, or `rex-proj setup --new` in a terminal.
+
 ## Use it
 
 In Claude Code, which loads the `rex-projects` skill, ask for a project:
@@ -221,6 +233,7 @@ The coordinator drives `rex-proj` for you. These are useful by hand:
 | Command | Does |
 | --- | --- |
 | `rex-proj doctor` | checks that everything is installed and configured |
+| `rex-proj upgrade` | updates rex-projects and asks the new setup questions |
 | `rex-proj setup` | changes the worker agent, routes and rules |
 | `rex-proj dash <project> --once` | prints the dashboard once |
 | `rex-proj ls <project>` | lists tasks with their state and PRs |
