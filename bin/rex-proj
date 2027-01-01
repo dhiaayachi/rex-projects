@@ -100,6 +100,13 @@ POLICY = {
         "on": "Every comment or message you post says it was written by an AI agent on the user's behalf.",
         "off": "Post comments and messages without an AI attribution line.",
     }),
+    "review": ("Adversarial review: should a second worker on another harness (Codex for Claude, Claude for Codex) "
+               "review every pushed change before it counts as done?", {
+        "every-change": "Every task that pushes a change gets an adversarial review task (`rex-proj start --review-of`), "
+                        "run by a different harness than the author, or at least a different model. The change is not "
+                        "done, and nothing asks the user to merge or apply it, until a review returns VERDICT: pass.",
+        "off": "No adversarial review tasks unless the user asks for one.",
+    }),
     "branch_update": ("How do workers bring a branch up to date with its base before pushing?", {
         "rebase": "Rebase on the latest base before every push. After a rebase you may push your worktree's branch "
                   "with --force-with-lease; never force-push any other branch, and never use plain --force.",
@@ -107,15 +114,21 @@ POLICY = {
     }),
 }
 POLICY_DEFAULTS = {"bot_reviews": "fix-and-reply", "human_reviews": "user", "merge": "brief", "attribution": "on",
-                   "branch_update": "rebase"}
+                   "review": "every-change", "branch_update": "rebase"}
 POLICY_START, POLICY_END = "<!-- rex-proj policy: start -->", "<!-- rex-proj policy: end -->"
+POLICY_KEYS_RE = re.compile(r"<!-- rex-proj policy keys: ([\w,]*) -->\n?")
+# The rules of blocks written before rules.md recorded its keys.
+POLICY_FIRST_KEYS = ("bot_reviews", "human_reviews", "merge", "attribution", "branch_update")
 ICONS = {"claude": ("\033[38;5;209m", "✻"), "codex": ("\033[97m", "◎"), "opencode": ("\033[38;5;111m", "▣")}
 ROUTES_FILE = os.environ.get("REX_WORKER_ROUTES", os.path.join(HOME, ".config/rex/rex-proj-routes.json"))
 DEFAULT_ROUTES = {
     "easy": [{"agent": "claude", "model": "haiku", "effort": "low"}, {"agent": "codex", "effort": "low"}, {"agent": "opencode"}],
     "medium": [{"agent": "claude", "model": "sonnet", "effort": "medium"}, {"agent": "codex", "effort": "medium"}, {"agent": "opencode"}],
     "hard": [{"agent": "claude", "model": "opus", "effort": "high"}, {"agent": "codex", "effort": "high"}, {"agent": "opencode"}],
+    # Reviewers: the first installed one on another harness than the author wins, else one on another model.
+    "review": [{"agent": "codex", "effort": "high"}, {"agent": "claude", "model": "opus", "effort": "high"}, {"agent": "opencode"}],
 }
+ROUTE_KEYS = DIFFICULTIES + ("review",)
 
 LIVE = ("starting", "working")
 TERMINAL = ("done", "blocked", "failed")
@@ -1031,8 +1044,8 @@ def load_routes():
     if not isinstance(custom, dict):
         return routes, "%s: expected an object keyed by difficulty" % ROUTES_FILE
     for level, choices in custom.items():
-        if level not in DIFFICULTIES:
-            return routes, "%s: unknown difficulty %r, use one of %s" % (ROUTES_FILE, level, ", ".join(DIFFICULTIES))
+        if level not in ROUTE_KEYS:
+            return routes, "%s: unknown key %r, use one of %s" % (ROUTES_FILE, level, ", ".join(ROUTE_KEYS))
         if isinstance(choices, dict):
             choices = [choices]
         if not isinstance(choices, list) or not all(isinstance(c, dict) and c.get("agent") in AGENTS for c in choices):
@@ -1072,6 +1085,33 @@ def resolve_worker(project, a):
     sys.exit("auto: no installed agent for %s tasks; install one or edit %s" % (difficulty, ROUTES_FILE))
 
 
+def resolve_reviewer(project, author, a):
+    """Picks the reviewer of a task: explicit flags, else the first installed review route on another harness
+    than the author, else one on another model. Never the author's own harness and model."""
+    same = lambda c: c["agent"] == author.get("agent") and (c.get("model") or None) == (author.get("model") or None)
+    if a.agent and a.agent.lower() != "auto":
+        choice = resolve_worker(project, a)
+        if same(choice):
+            sys.exit("reviewer %s is the author's own harness and model: pick another" % runner_label(choice))
+        if choice["agent"] == author.get("agent"):
+            print("review: same harness as the author (%s), different model only" % choice["agent"], file=sys.stderr)
+        return dict(choice, review=True)
+    routes, error = load_routes()
+    if error:
+        sys.exit(error)
+    installed = [r for r in routes.get("review") or [] if agent_bin(r["agent"])]
+    pick = next((r for r in installed if r["agent"] != author.get("agent")), None)
+    if not pick:
+        pick = next((r for r in installed if not same(r)), None)
+        if pick:
+            print("review: no other harness installed, using %s with another model" % pick["agent"], file=sys.stderr)
+    if not pick:
+        sys.exit("review: no reviewer differs from the author (%s); install another agent or add a \"review\" "
+                 "route with another model to %s" % (runner_label(dict({"model": None, "effort": None}, **author)), ROUTES_FILE))
+    return {"agent": pick["agent"], "model": a.model or pick.get("model"), "effort": a.effort or pick.get("effort"),
+            "difficulty": (a.difficulty or "medium").lower(), "review": True}
+
+
 def agent_rules(role):
     linked = os.path.join(HOME, ".claude", "agents", "rex-%s.md" % role)
     if os.path.exists(linked):
@@ -1079,9 +1119,10 @@ def agent_rules(role):
     return os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(SELF))), "agents", "rex-%s.md" % role)
 
 
-def agent_command(role, choice, message, session_name, session_id=None, resume=None):
+def agent_command(role, choice, message, session_name, session_id=None, resume=None, writable=None):
     """The agent CLI for a coordinator or worker. REX_<AGENT>_ARGS adds flags before the prompt. session_id
-    names a new Claude Code session; resume continues the agent session with that ID."""
+    names a new Claude Code session; resume continues the agent session with that ID. writable is a directory
+    outside the worktree that Codex may write to."""
     agent, model, effort = choice["agent"], choice.get("model"), choice.get("effort")
     cmd = [agent_bin(agent)]
     extra = shlex.split(os.environ.get("REX_%s_ARGS" % agent.upper(), ""))
@@ -1091,17 +1132,22 @@ def agent_command(role, choice, message, session_name, session_id=None, resume=N
         cmd += ["--effort", effort] if effort else []
         cmd += ["--resume", resume] if resume else ["--session-id", session_id] if session_id else []
         return cmd + extra + [message]
-    if agent == "codex" and resume:
-        cmd += ["resume"] + (["-m", model] if model else [])
+    if agent == "codex":
+        cmd += ["resume"] if resume else []
+        # The state dir is outside the worktree: workspace-write lets codex write its status and report there.
+        if writable and not {"-s", "--sandbox", "--dangerously-bypass-approvals-and-sandbox"} & {x.split("=")[0] for x in extra}:
+            cmd += ["-s", "workspace-write"]
+        if writable and "--dangerously-bypass-approvals-and-sandbox" not in extra:
+            cmd += ["--add-dir", writable]
+        cmd += ["-m", model] if model else []
         cmd += ["-c", 'model_reasoning_effort="%s"' % effort] if effort else []
-        return cmd + extra + [resume, message]
+        if resume:
+            return cmd + extra + [resume, message]
     claude_md = os.path.join(HOME, ".claude", "CLAUDE.md")
     prompt = ("You are the rex-%s. Your role and rules are in %s: read it first and ignore its frontmatter. %s%s"
               % (role, agent_rules(role), ("Follow the user's instructions in %s where they apply. " % claude_md)
                  if os.path.exists(claude_md) else "", message))
     if agent == "codex":
-        cmd += ["-m", model] if model else []
-        cmd += ["-c", 'model_reasoning_effort="%s"' % effort] if effort else []
         return cmd + extra + [prompt]
     if model:
         cmd += ["--model", model if "#" in model or not effort else "%s#%s" % (model, effort)]
@@ -1111,8 +1157,9 @@ def agent_command(role, choice, message, session_name, session_id=None, resume=N
     return cmd + extra + ["--prompt", prompt]
 
 
-def worker_command(choice, brief, session_name, session_id=None):
-    return agent_command("worker", choice, "Read your brief at %s and follow it." % brief, session_name, session_id)
+def worker_command(choice, brief, session_name, session_id=None, writable=None):
+    return agent_command("worker", choice, "Read your brief at %s and follow it." % brief, session_name, session_id,
+                         writable=writable)
 
 
 def codex_session(cwd, since):
@@ -1163,11 +1210,12 @@ def policy_text(values=None):
     lines = [POLICY_START, "## Defaults from rex-proj setup", "",
              "Rules below this block, or a later change to one of these lines, win over these defaults.", ""]
     lines += ["- " + POLICY[key][1][values[key]] for key in POLICY]
-    return "\n".join(lines + [POLICY_END]) + "\n"
+    return "\n".join(lines + ["<!-- rex-proj policy keys: %s -->" % ",".join(POLICY), POLICY_END]) + "\n"
 
 
 def ensure_policy(project):
-    """Adds the setup defaults to the project's rules.md once; later edits to the file are kept."""
+    """Adds the setup defaults to the project's rules.md, and later the rules a newer rex-proj added to them;
+    the user's edits to the file are kept."""
     path = sdir(project, "rules.md")
     try:
         with open(path) as f:
@@ -1176,6 +1224,18 @@ def ensure_policy(project):
         text = ""
     if POLICY_START not in text:
         write_text(path, policy_text() + ("\n" + text if text else ""))
+        return
+    if POLICY_END not in text:
+        return
+    m = POLICY_KEYS_RE.search(text)
+    known = m.group(1).split(",") if m else POLICY_FIRST_KEYS
+    values = policy_values()
+    missing = [key for key in POLICY if key not in known]
+    if missing:
+        text = POLICY_KEYS_RE.sub("", text, 1)
+        lines = "".join("- " + POLICY[key][1][values[key]] + "\n" for key in missing)
+        keys = "<!-- rex-proj policy keys: %s -->\n" % ",".join(list(known) + missing)
+        write_text(path, text.replace(POLICY_END, lines + keys + POLICY_END, 1))
 
 
 def cmd_policy(a):
@@ -1205,6 +1265,17 @@ def cmd_start(a):
     if isinstance(plan, dict) and str(plan.get("phase") or "").lower() == "planning":
         sys.exit("%s is still in planning: workers start once the user starts execution "
                  "and state.json says \"phase\": \"executing\"" % project)
+    name = short_name(a.name)
+    if a.review_of:
+        author = (meta(project).get("choices") or {}).get(a.review_of)
+        if not author:
+            sys.exit("task %s has no recorded worker to review: review a task started with rex-proj start" % a.review_of)
+        if author.get("review"):
+            sys.exit("task %s is itself a review: review the task that made the change" % a.review_of)
+        choice = resolve_reviewer(project, author, a)
+        choice["review_of"] = a.review_of
+    else:
+        choice = resolve_worker(project, a)
     live = sessions()
     if live is None:
         sys.exit("cannot reach the Rex server")
@@ -1213,11 +1284,9 @@ def cmd_start(a):
         sys.exit("no session for %s: run `rex-proj init %s` first" % (project, project))
     if task in (live_workers(project) or {}):
         sys.exit("task %s already has a live worker" % task)
-    name = short_name(a.name)
-    choice = resolve_worker(project, a)
     session_name = "%s: %s" % (title_of(project), name)
     session_id = str(uuid.uuid4()) if choice["agent"] == "claude" and not a.command else None
-    agent = a.command or worker_command(choice, brief, session_name, session_id)
+    agent = a.command or worker_command(choice, brief, session_name, session_id, sdir(project))
     limit = int(budget * HARD_FACTOR * 60) if HARD_FACTOR > 0 else 0
     write_json(tfile(project, task, ".resume.json"), {"choice": choice, "session_name": session_name,
                                                       "session": session_id, "cwd": cwd, "limit": limit})
@@ -1229,6 +1298,7 @@ def cmd_start(a):
               names=dict(m.get("names") or {}, **{task: name}),
               started_at=dict(m.get("started_at") or {}, **{task: time.time()}),
               runners=dict(m.get("runners") or {}, **{task: runner_label(choice)}),
+              choices=dict(m.get("choices") or {}, **{task: choice}),
               budgets=dict(m.get("budgets") or {}, **{task: budget}))
     wins = windows(sid) or []
     tabs = [w for w in wins if w["label"] == stream or re.fullmatch(re.escape(stream) + r" \d+", w["label"])]
@@ -1281,7 +1351,8 @@ def cmd_worker(a):
             command = None
             reason = "could not resume after a Rex restart: no agent session was recorded for this task"
         else:
-            command = agent_command("worker", spec["choice"], RESUME_MSG, spec["session_name"], resume=spec["session"])
+            command = agent_command("worker", spec["choice"], RESUME_MSG, spec["session_name"], resume=spec["session"],
+                                    writable=sdir(project))
             started = (meta(project).get("started_at") or {}).get(task) or began
             limit = max(int(spec.get("limit") or 0) - int(began - started), 600) if spec.get("limit") else 0
     signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -1444,10 +1515,10 @@ def cmd_setup(a):
     routes = {}
     for item in a.route or []:
         level, sep, rest = item.partition("=")
-        if not sep or level not in DIFFICULTIES:
-            sys.exit("bad --route %r: use <easy|medium|hard>=agent[,model[,effort]][;agent,...]" % item)
+        if not sep or level not in ROUTE_KEYS:
+            sys.exit("bad --route %r: use <easy|medium|hard|review>=agent[,model[,effort]][;agent,...]" % item)
         routes[level] = [parse_route(r) for r in rest.split(";") if r.strip()]
-    builtin = {level: [r for r in DEFAULT_ROUTES[level] if r["agent"] in found] for level in DIFFICULTIES}
+    builtin = {level: [r for r in DEFAULT_ROUTES[level] if r["agent"] in found] for level in ROUTE_KEYS}
     show = lambda rs: "; ".join(",".join(r.get(k, "") for k in ("agent", "model", "effort")).rstrip(",") for r in rs)
     lead = (a.coordinator or "").lower() or None
     if interactive:
@@ -1458,11 +1529,11 @@ def cmd_setup(a):
         if agent != "auto":
             model = ask("Default model (empty: the agent's default)") or None
             effort = ask("Default effort (empty: the agent's default)") or None
-        current, error = load_routes() if os.path.exists(ROUTES_FILE) else (builtin, None)
-        current = builtin if error else current
+        saved, error = load_routes() if os.path.exists(ROUTES_FILE) else (builtin, None)
+        saved = builtin if error else saved
         print("Auto-mode routes, first installed agent wins. Format: agent,model,effort; agent,model,effort")
         for level in DIFFICULTIES:
-            answer = ask("  %s" % level, show(current[level]))
+            answer = ask("  %s" % level, show(saved[level]))
             routes[level] = [parse_route(r) for r in answer.split(";") if r.strip()]
     rules = {}
     for item in a.rule or []:
@@ -1480,6 +1551,10 @@ def cmd_setup(a):
             while answer not in choices:
                 answer = ask("  use one of %s" % ", ".join(choices), current[key]).lower()
             rules[key] = answer
+            if key == "review" and answer != "off":
+                print("  Reviewers, first installed one on another harness than the author wins. Format as for routes.")
+                answer = ask("    review", show(saved["review"]))
+                routes["review"] = [parse_route(r) for r in answer.split(";") if r.strip()]
     if rules:
         set_conf({"REX_POLICY_" + k.upper(): v for k, v in rules.items()})
         os.environ.update({"REX_POLICY_" + k.upper(): v for k, v in rules.items()})
@@ -1505,8 +1580,8 @@ def cmd_setup(a):
             base, error = load_routes()
             if error:
                 sys.exit(error + " (use --force to replace it)")
-        table = {level: routes.get(level) or base[level] for level in DIFFICULTIES}
-        empty = [level for level in DIFFICULTIES if not any(r["agent"] in found for r in table[level])]
+        table = {level: routes.get(level) or base[level] for level in ROUTE_KEYS}
+        empty = [level for level in ROUTE_KEYS if not any(r["agent"] in found for r in table[level])]
         if empty:
             sys.exit("no installed agent for %s; routes not written" % ", ".join(empty))
         os.makedirs(os.path.dirname(ROUTES_FILE), exist_ok=True)
@@ -1514,7 +1589,8 @@ def cmd_setup(a):
         print("wrote " + ROUTES_FILE)
     else:
         print("kept %s (pass --route or --force to change it)" % ROUTES_FILE)
-    for level, pick in ((lv, next((r for r in load_routes()[0][lv] if agent_bin(r["agent"])), None)) for lv in DIFFICULTIES):
+    shown = ROUTE_KEYS if policy_values()["review"] != "off" else DIFFICULTIES
+    for level, pick in ((lv, next((r for r in load_routes()[0][lv] if agent_bin(r["agent"])), None)) for lv in shown):
         print("auto %s -> %s" % (level, runner_label(dict({"model": None, "effort": None}, **pick)) if pick else "nothing"))
 
 
@@ -1568,6 +1644,16 @@ def cmd_doctor(a):
         pick = next((r for r in routes.get(level) or [] if agent_bin(r["agent"])), None)
         checks.append(("auto %s -> %s" % (level, runner_label(dict({"model": None, "effort": None}, **pick)) if pick else "nothing"),
                        pick and True, "install one of its agents or edit " + ROUTES_FILE))
+    if not error and policy_values()["review"] != "off":
+        reviewers = [r for r in routes.get("review") or [] if agent_bin(r["agent"])]
+        checks.append(("review routes", reviewers or None, "add a \"review\" route with an installed agent to " + ROUTES_FILE))
+        for level in DIFFICULTIES if reviewers else ():
+            pick = next((r for r in routes.get(level) or [] if agent_bin(r["agent"])), None)
+            other = pick and next((r for r in reviewers if r["agent"] != pick["agent"]), None)
+            if pick and not other:
+                print("warn review of %s tasks (%s) has no other harness, only another model" % (level, pick["agent"]))
+            elif other:
+                print("info review of %s tasks (%s) -> %s" % (level, pick["agent"], runner_label(dict({"model": None, "effort": None}, **other))))
     bad = 0
     for name, ok, fix in checks:
         print("%s %s%s" % ("ok  " if ok else "FAIL", name, "" if ok else ": " + fix))
@@ -1606,6 +1692,17 @@ def cmd_check(a):
             problems.append("task %s: worker says %s, state.json still says running" % (t["id"], t["raw"]))
         if t["state"] in ("blocked", "needs_input") and not named_in(t, waiting):
             problems.append("task %s is %s but no waiting_on_user line names it or its PR" % (t["id"], t["state"]))
+    if policy_values()["review"] != "off":
+        recs = {tid: rec for body in (st.get("streams") or {}).values()
+                for tid, rec in ((body or {}).get("tasks") or {}).items() if isinstance(rec, dict)}
+        choices = meta(project).get("choices") or {}
+        reviewed = {rec.get("review_of") for rec in recs.values()} | {c.get("review_of") for c in choices.values()}
+        for tid, rec in recs.items():
+            is_review = rec.get("review_of") or (choices.get(tid) or {}).get("review")
+            if (str(rec.get("state") or "").startswith("done") and rec.get("pr") and not is_review
+                    and tid not in reviewed and not rec.get("review_skip")):
+                problems.append("task %s pushed a change (PR %s) with no review task (review_of) and no review_skip reason"
+                                % (tid, rec.get("pr")))
     for url, info in prs.items():
         if pr_verdict(info)[0] == 1 and not any(mentions(w, url) for w in waiting):
             problems.append("%s is %s but no waiting_on_user line names it" % (pr_label(url), pr_verdict(info)[3]))
@@ -1721,6 +1818,8 @@ def main():
     p.add_argument("--budget", type=int, help="minutes the task should take (default REX_WORKER_BUDGET_MINUTES or 60); "
                    "watch reports LONG past it, the worker is stopped at REX_WORKER_HARD_FACTOR (3) times it")
     p.add_argument("--difficulty", help="easy, medium or hard (default medium): picks the route in auto mode")
+    p.add_argument("--review-of", metavar="TASK", help="make this an adversarial review of TASK's change, run by a different "
+                   "harness than TASK's worker (else a different model), picked from the \"review\" routes")
     p = add("kill", cmd_kill, "close a worker pane, or every worker pane with --all")
     p.add_argument("task", nargs="?")
     p.add_argument("--all", action="store_true")
@@ -1743,7 +1842,7 @@ def main():
     p.add_argument("--model", help="default model for that agent (not used with auto)")
     p.add_argument("--effort", help="default effort for that agent (not used with auto)")
     p.add_argument("--route", action="append", metavar="LEVEL=AGENT[,MODEL[,EFFORT]][;...]",
-                   help="auto-mode choices for easy, medium or hard, in order; repeat per difficulty")
+                   help="auto-mode choices for easy, medium, hard or review (reviewers), in order; repeat per key")
     p.add_argument("--force", action="store_true", help="replace an existing routes file")
     p.add_argument("--rule", action="append", metavar="NAME=VALUE",
                    help="; ".join("%s=%s" % (k, "|".join(c)) for k, (q, c) in POLICY.items()) + " (repeat per rule)")

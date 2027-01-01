@@ -134,6 +134,23 @@ replaces the built-in one:
 
 A project can override the default (the coordinator asks while planning), and a single task can too.
 
+### Adversarial review
+
+On by default, and `setup` asks whether to keep it. Every change a worker pushes gets a review by a second worker on
+a different harness: a Claude-written change is reviewed by Codex and a Codex-written one by Claude. The reviewer changes nothing; it hunts for real failures, backs
+each finding with evidence and ends with `VERDICT: pass` or `VERDICT: changes`. The coordinator judges the findings,
+starts a fix task and a new review for the ones it accepts, and asks you to merge or apply only once a review passes.
+
+Reviewers come from the `review` key of the routes file: the first installed one on another harness than the
+author's wins, else one on another model. Built-in: Codex `high`, then Claude `opus` `high`, then opencode.
+
+```json
+{ "review": [{"agent": "codex", "effort": "xhigh"}, {"agent": "claude", "model": "opus", "effort": "high"}] }
+```
+
+Turn it off with the `review` rule (`rex-proj setup`, or `--rule review=off`), for all projects or in one project's
+`rules.md`.
+
 > Codex and opencode support, as coordinator or worker, is experimental: their command-line flags for model and effort have not been
 > tested against every version. If yours differ, add flags with `REX_CODEX_ARGS` / `REX_OPENCODE_ARGS`.
 
@@ -148,6 +165,7 @@ at the top of every project's `rules.md`, where you can change them for that pro
 | Human reviews | `user`: workers report them and you decide · `workers`: workers address and answer them |
 | Merging | `brief`: only when the task's brief says so · `never` |
 | AI attribution | `on`: every comment agents post says an AI agent wrote it for you · `off` |
+| Adversarial review | `every-change`: each pushed change is reviewed by another harness before it is done · `off` |
 | Updating a branch | `rebase` (then push with `--force-with-lease`) · `merge` (never force-push) |
 
 Always, whatever the rules: workers stay in their own worktree, never wait for a person, never write to issue
@@ -186,7 +204,7 @@ Set these as environment variables or as `KEY=value` lines in `~/.config/rex/rex
 | `REX_WORKER_AGENT` | `claude` | default worker agent: `claude`, `codex`, `opencode` or `auto` |
 | `REX_WORKER_MODEL`, `REX_WORKER_EFFORT` | agent default | default model and effort for that agent |
 | `REX_WORKER_ROUTES` | `~/.config/rex/rex-proj-routes.json` | auto-mode routes file |
-| `REX_POLICY_BOT_REVIEWS`, `_HUMAN_REVIEWS`, `_MERGE`, `_ATTRIBUTION`, `_BRANCH_UPDATE` | see [Rules](#rules) | worker rules |
+| `REX_POLICY_BOT_REVIEWS`, `_HUMAN_REVIEWS`, `_MERGE`, `_ATTRIBUTION`, `_REVIEW`, `_BRANCH_UPDATE` | see [Rules](#rules) | worker rules |
 | `REX_WORKER_BUDGET_MINUTES` | `60` | default time budget of a worker |
 | `REX_WORKER_HARD_FACTOR` | `3` | stop a worker at this many times its budget; `0` turns it off |
 | `REX_CLAUDE_ARGS`, `REX_CODEX_ARGS`, `REX_OPENCODE_ARGS` | none | extra flags for that agent's CLI |
