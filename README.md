@@ -121,7 +121,13 @@ re-reads every PR, and `?` lists the keys. The list scrolls to keep the selectio
 A detail pane, under the list or beside it in a wide pane, shows more about the selected item: the full text of a
 decision and any detail after ` | ` in its `dashboard.decisions.txt` line; a task's goal, status file, PRs and the end
 of its report; a PR's approvers, review state, merge state and failing checks. `J`/`K` or Page Down/Up scroll it, and
-`d` hides or shows it. `install.sh` adds the block to Rex's `init.lua`; older servers skip it and keep the terminal dashboard. Set
+`d` hides or shows it.
+
+| A running worker | A PR, in a tall pane |
+| --- | --- |
+| ![Detail pane for a running worker](docs/dashboard-task.png) | ![Detail pane for a PR, under the list](docs/dashboard-pr.png) |
+
+`install.sh` adds the block to Rex's `init.lua`; older servers skip it and keep the terminal dashboard. Set
 `REX_DASHBOARD=terminal` to always use the terminal one.
 
 ## Configuration

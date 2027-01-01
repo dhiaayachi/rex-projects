@@ -675,7 +675,7 @@ def build(project, st, tasks, prs, pr_time, detail, moved=None, keys=False, lege
     out = []
     waiting = waiting_on_user(project, st)
     stale = stale_waiting(waiting, {u: (i or {}).get("state") for u, i in prs.items()})
-    needs, about = [], []
+    needs, about, need_rows = [], [], {}
     for i, w in enumerate(waiting):
         head = w.split(" | ")[0]
         about.append({"need": head, "text": w, "stale": stale.get(i), "urls": [u for u in urls if mentions(head, u)],
@@ -704,7 +704,7 @@ def build(project, st, tasks, prs, pr_time, detail, moved=None, keys=False, lege
         summary.insert(needs_at, "%s%d need you%s" % (YELLOW + BOLD, len(needs), RESET + DIM))
         out += ["", YELLOW + BOLD + "NEEDS YOU (%d)" % len(needs) + RESET]
         for i, (w, a) in enumerate(zip(needs, about), 1):
-            ROWS[len(out)] = ("need", a)
+            need_rows[len(out)] = a
             out.append(" %d. %s" % (i, w))
     head = [BOLD + title_of(project).upper() + RESET + "  " + DIM + clock(now) + RESET,
             DIM + " · ".join(summary) + RESET,
@@ -712,6 +712,7 @@ def build(project, st, tasks, prs, pr_time, detail, moved=None, keys=False, lege
     if st.get("_broken"):
         head.append(RED + "state.json is not valid JSON: the plan is not shown" + RESET)
     out = head + out
+    ROWS.update({i + len(head): ("need", a) for i, a in need_rows.items()})
 
     width = min(30, max([len(t["name"] or t["id"]) for t in tasks] or [0]))
     jump = {t["id"]: i for i, t in enumerate(jumpable(tasks), 1)} if keys else {}
