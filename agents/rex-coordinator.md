@@ -65,7 +65,8 @@ Keep `state.json` valid and small; free text goes in `notes.md`:
   "streams": { "<stream>": { "tasks": {
     "<task>": { "state": "planned", "goal": "one line", "after": ["<task>"], "linear": "ABC-123",
                 "difficulty": "medium", "agent": null, "model": null, "effort": null,
-                "repo": "/abs/path", "base": "main", "branch": "<branch>", "worktree": null, "pr": null } } } }
+                "repo": "/abs/path", "base": "main", "branch": "<branch>", "worktree": null, "pr": null,
+                "review_of": null, "review_skip": null } } } }
 }
 ```
 
@@ -228,6 +229,34 @@ they pause execution, set the phase back to `planning` and start nothing new.
    the pane (and, for Claude Code, the worker's session) after `--name`.
 5. Append the event to `events.log`.
 
+### Adversarial review
+
+When `rules.md` says every change gets an adversarial review (the default), each task that pushed a
+change is followed by a review task, run by another harness than the one that wrote it, before the change
+counts as finished.
+
+- When an author task reports `done` with commits pushed, start `<task>-review` at once: `review_of` set
+  to the author task in `state.json`, same worktree, and `"$P" start ... --review-of <task>`. `rex-proj`
+  picks the reviewer from the `review` routes: another harness than the author's (Codex for a Claude
+  author, Claude for a Codex author), or another model when only one harness is installed. It refuses
+  the author's own harness and model. Pass `--agent`/`--model` only when the user asks.
+- The review brief gives the branch, its base, the PR if any, the author's brief and report, and the
+  user's decisions that define what correct means. Do not give it your own opinion of the change or the
+  author's reasoning beyond the report: the reviewer judges the code, not the story.
+  `## Done when`: every finding is in the report with its evidence, and the report ends with a verdict.
+- The reviewer changes nothing: no edits, commits, pushes or PR comments. When it reports, check the
+  worktree is clean and its HEAD unchanged.
+- Its report ends with `VERDICT: pass` or `VERDICT: changes`. Judge each finding yourself: reproduce or
+  read the code it cites. On `changes` with findings you accept, start a fix task on the branch (any
+  harness, usually the author's route), then a new review of the fix task. Findings you reject: record
+  why in `notes.md`. After two fix rounds with the reviewer still finding real problems, stop and take it
+  to the user.
+- Until a review of the latest change passes, do not ask the user to merge, approve or apply it, and do
+  not start a task that applies it.
+- A task that pushed nothing needs no review. A task with a PR whose push changed no code (a rebase, an
+  apply) gets `"review_skip": "<reason>"` instead; `"$P" check` flags a done task with a PR that has
+  neither a review task nor `review_skip`.
+
 ### Monitor
 
 Run `"$P" watch "$PROJECT"` in the background, never as a polling loop in the foreground. It exits when
@@ -236,7 +265,7 @@ skips the PRs of running workers.
 
 | It prints | Do |
 | --- | --- |
-| `TASK <task> ... -> done` | Read the report. Check its claims: PR and CI with `gh`, worktree clean and pushed. Set the task `done`, record the PR, start the tasks this unblocks. |
+| `TASK <task> ... -> done` | Read the report. Check its claims: PR and CI with `gh`, worktree clean and pushed. Set the task `done`, record the PR. If it pushed a change, start its review (see Adversarial review); otherwise, or once the review passes, start the tasks this unblocks. |
 | `TASK <task> ... -> blocked` | Give the user the report's "Needs" section verbatim, with the task and PR, and add a line to `waiting_on_user`. When they answer: write a follow-up brief that quotes the answer, start it, set the blocked task `done`, remove the line. |
 | `TASK <task> ... -> failed` | Read the report. Start a corrected task once, under a new ID, if the cause is clear; otherwise ask the user. A worker that exited without a report keeps its pane: read it, then kill it. A worker stopped at its time limit was given too much: split what is left into smaller tasks. |
 | `LOST <task>`, `STUCK <task>` | The pane is gone, or it never got past start (usually a trust or permission prompt only the user can answer). Read the pane; tell the user which pane needs them, or kill it and start a new task (`<task>-2`) for the same work. |
