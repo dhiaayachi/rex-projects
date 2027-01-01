@@ -6,6 +6,19 @@ mkdir -p ~/.claude/skills ~/.claude/agents ~/.config/rex/bin
 ln -sfn "$D/skills/rex-projects" ~/.claude/skills/rex-projects
 for f in "$D"/agents/*.md; do ln -sf "$f" ~/.claude/agents/; done
 for f in "$D"/bin/rex-*; do ln -sf "$f" ~/.config/rex/bin/; done
+# Resume rules, so a Rex server restart brings dashboards and workers back (Claude Code coordinators resume on their own).
+INIT="${REX_CONFIG:-$HOME/.config/rex/init.lua}"
+mkdir -p "$(dirname "$INIT")"
+if ! grep -q 'resume.trust.rexproj-worker' "$INIT" 2>/dev/null; then
+  cat >> "$INIT" <<'LUA'
+
+-- rex-projects: let Rex start dashboards and workers again after a server restart
+local rexproj = os.getenv("HOME") .. "/.config/rex/bin/rex-proj"
+rex.set("resume.trust.rexproj-dash", { command = { rexproj, "dash", rex.match.name, "--resumed" } })
+rex.set("resume.trust.rexproj-worker", { command = { rexproj, "worker", rex.match.name, rex.match.name, "--resume" } })
+LUA
+fi
+command -v rex >/dev/null && rex config reload >/dev/null 2>&1 || true
 if [ -t 0 ]; then
   ~/.config/rex/bin/rex-proj setup
 else
