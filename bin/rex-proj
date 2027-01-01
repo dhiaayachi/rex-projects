@@ -628,6 +628,8 @@ def stale_waiting(waiting, pr_states):
 
 CLICKS = {}
 PR_ROWS = {}
+ROWS = {}
+DETAIL_LINES = 60
 DASH_FLAVOR = "dev.rexprojects.dashboard"
 
 
@@ -640,6 +642,7 @@ def build(project, st, tasks, prs, pr_time, detail, moved=None, keys=False, lege
     now, moved = time.time(), moved or {}
     CLICKS.clear()
     PR_ROWS.clear()
+    ROWS.clear()
     hidden = ("cleaned", "cancel", "parked")
     fresh = lambda key: now - moved.get(key, 0) < 900
     new = lambda key: CYAN + " ←" + RESET if fresh(key) else ""
@@ -672,9 +675,11 @@ def build(project, st, tasks, prs, pr_time, detail, moved=None, keys=False, lege
     out = []
     waiting = waiting_on_user(project, st)
     stale = stale_waiting(waiting, {u: (i or {}).get("state") for u, i in prs.items()})
-    needs = []
+    needs, about = [], []
     for i, w in enumerate(waiting):
         head = w.split(" | ")[0]
+        about.append({"need": head, "text": w, "stale": stale.get(i), "urls": [u for u in urls if mentions(head, u)],
+                      "tasks": [t for t in tasks if t["id"] in head]})
         if i in stale:
             needs.append(DIM + head + RESET + YELLOW + "  (stale? %s)" % stale[i] + RESET)
         else:
@@ -689,14 +694,18 @@ def build(project, st, tasks, prs, pr_time, detail, moved=None, keys=False, lege
         if not named_in(t, waiting):
             color, mark, name = STYLE.get(t["state"], ("", "●", t["state"]))
             needs.append("%s%s %s%s %s%s" % (color, name, t["id"], RESET, DIM + t["note"] + RESET if t["note"] else "", new(t["id"])))
+            about.append({"need": "task " + t["id"], "text": "", "urls": list(t["prs"]), "tasks": [t]})
     for url in urls:
         rank, color, mark, text = pr_verdict(prs.get(url))
         if rank == 1 and not any(mentions(w, url) for w in waiting):
             needs.append("%s%s%s %s%s" % (color, text, RESET, pr_label(url), new(url)))
+            about.append({"need": "pr " + url, "text": "", "urls": [url], "tasks": [t for t in tasks if url in t["prs"]]})
     if needs:
         summary.insert(needs_at, "%s%d need you%s" % (YELLOW + BOLD, len(needs), RESET + DIM))
         out += ["", YELLOW + BOLD + "NEEDS YOU (%d)" % len(needs) + RESET]
-        out += [" %d. %s" % (i, w) for i, w in enumerate(needs, 1)]
+        for i, (w, a) in enumerate(zip(needs, about), 1):
+            ROWS[len(out)] = ("need", a)
+            out.append(" %d. %s" % (i, w))
     head = [BOLD + title_of(project).upper() + RESET + "  " + DIM + clock(now) + RESET,
             DIM + " · ".join(summary) + RESET,
             DIM + " · ".join(p for p in (plan_age, read) if p) + RESET]
@@ -722,6 +731,7 @@ def build(project, st, tasks, prs, pr_time, detail, moved=None, keys=False, lege
             key = (YELLOW + "%d" % jump[t["id"]] + RESET) if t["id"] in jump else (" " if jump else "")
             if t["id"] in jump:
                 CLICKS[len(out)] = t
+            ROWS[len(out)] = ("task", t)
             out.append(" %s%s%s%s %-*s  %s%s" % (key + " " if key else "", color, icon, RESET, width, t["name"] or t["id"], times, new(t["id"])))
             if note:
                 out.append("   " + note)
@@ -740,6 +750,7 @@ def build(project, st, tasks, prs, pr_time, detail, moved=None, keys=False, lege
         for rank, url, color, mark, text in sorted(rows, key=lambda r: r[0]):
             task = DIM + owner.get(url, "watched") + RESET if detail == 2 else ""
             PR_ROWS[len(out)] = url
+            ROWS[len(out)] = ("pr", url)
             out.append(" %s%s%s %-*s %s%s%s  %s%s" % (color, mark, RESET, lw, pr_label(url), color, text, RESET, task, new(url)))
 
     ids = {t["id"]: t for t in tasks}
@@ -747,9 +758,11 @@ def build(project, st, tasks, prs, pr_time, detail, moved=None, keys=False, lege
     if planned and detail:
         out += ["", BOLD + "NEXT" + RESET + DIM + "  %d ready of %d planned" % (len(ready), len(planned)) + RESET]
         for t in ready[:3]:
+            ROWS[len(out)] = ("next", t)
             out.append(" %s○%s %-*s %s%s%s" % (DIM, RESET, width, t["id"], DIM, t["goal"], RESET))
         if not ready:
             for t in planned[:3]:
+                ROWS[len(out)] = ("next", t)
                 why = []
                 for dep in t["after"]:
                     d = ids.get(dep)
@@ -838,6 +851,130 @@ def track_moves(tasks, prs, seen, moved, now):
         seen[key] = value
 
 
+def plain(text):
+    return ANSI_RE.sub("", text)
+
+
+def file_tail(path, count):
+    lines = tail(path, count + 1)
+    return (["…"] + lines[-count:]) if len(lines) > count else lines
+
+
+def pr_lines(url, info, owner=None):
+    """What the detail pane says about one PR."""
+    out = ["%s  %s" % (pr_label(url), pr_verdict(info)[3]), url]
+    if info is None:
+        return out + ["no data from gh yet: not read since the dashboard started, or gh failed (press r to re-read)"]
+    if owner:
+        out.append("task: " + owner)
+    out.append("author: " + login(info) + ("  (draft)" if info.get("isDraft") else ""))
+    if info.get("mergedAt"):
+        out.append("merged: " + info["mergedAt"][:16].replace("T", " ") + " UTC")
+    approvals = sorted({login(r) for r in info.get("reviews") or [] if r.get("state") == "APPROVED"})
+    changes = sorted({login(r) for r in info.get("reviews") or [] if r.get("state") == "CHANGES_REQUESTED"})
+    out.append("approved by: " + (", ".join(approvals) or "nobody yet"))
+    if changes:
+        out.append("changes requested by: " + ", ".join(changes))
+    if info.get("reviewDecision"):
+        out.append("review decision: " + info["reviewDecision"].lower().replace("_", " "))
+    if info.get("mergeStateStatus"):
+        out.append("merge state: " + info["mergeStateStatus"].lower())
+    failing, running = pr_checks(info)
+    checks = info.get("statusCheckRollup") or []
+    out.append("checks: %d, %d failing, %d running" % (len(checks), len(failing), running))
+    out += ["  failing: " + name for name in failing]
+    return out
+
+
+def task_lines(project, t, prs, now):
+    """What the detail pane says about one task: its state, status file, PRs and the end of its report."""
+    out = ["%s  %s" % (t["name"] or t["id"], t["state"])]
+    if t["name"]:
+        out.append("task: " + t["id"])
+    facts = []
+    if t["runner"]:
+        facts.append("runner " + t["runner"])
+    if t["tab"]:
+        facts.append("tab " + t["tab"])
+    if t["since"]:
+        facts.append("running " + age(now - t["since"]) + (" of %dm budget" % t["budget"] if t["budget"] else ""))
+    if t["mtime"]:
+        facts.append("status updated %s ago" % age(now - t["mtime"]))
+    if facts:
+        out.append(" · ".join(facts))
+    if t["goal"]:
+        out += ["", "GOAL", t["goal"]]
+    if t["after"]:
+        out.append("after: " + ", ".join(t["after"]))
+    if t["linear"]:
+        out.append("linear: " + t["linear"])
+    if t["prs"]:
+        out += ["", "PRS"] + ["%s  %s" % (pr_label(u), pr_verdict(prs.get(u))[3]) for u in t["prs"]]
+    status = read_status(project, t["id"])
+    if status and status["lines"]:
+        out += ["", "STATUS"] + status["lines"][-15:]
+    for ext, title in ((".report.md", "REPORT"), (".findings.md", "FINDINGS")):
+        path = tfile(project, t["id"], ext)
+        if os.path.exists(path):
+            out += ["", "%s (end of %s)" % (title, os.path.basename(path))] + file_tail(path, 15)
+            break
+    files = [tfile(project, t["id"], ext) for ext in (".brief.md", ".report.md", ".findings.md")]
+    files = [f for f in files if os.path.exists(f)]
+    if files:
+        out += ["", "FILES"] + files
+    return out
+
+
+def need_lines(project, a, prs, now):
+    """What the detail pane says about one item that needs the user."""
+    out = []
+    if a["text"]:
+        head, _, more = a["text"].partition(" | ")
+        out.append(head)
+        if more:
+            out += [""] + [part.strip() for part in more.split(" | ")]
+    if a.get("stale"):
+        out += ["", "Probably stale: %s. Ask the coordinator to update the list." % a["stale"]]
+    for url in a["urls"]:
+        owner = next((t["id"] for t in a["tasks"] if url in t["prs"]), None)
+        out += [""] + pr_lines(url, prs.get(url), owner)
+    for t in a["tasks"]:
+        out += [""] + task_lines(project, t, prs, now)
+    if not a["text"] and not out:
+        out.append(a["need"])
+    return out
+
+
+def row_model(kind, subject):
+    """The row the Lua block keeps: its key and what enter opens."""
+    if kind == "task":
+        return {"key": "task:" + subject["id"], "task": subject["id"], "name": subject["name"] or subject["id"],
+                "session": subject["session"], "block": subject["block"]}
+    if kind == "pr":
+        return {"key": "url:" + subject, "url": subject}
+    if kind == "next":
+        return {"key": "next:" + subject["id"], "next": subject["id"]}
+    live = next((t for t in subject["tasks"] if t["block"]), None)
+    row = {"key": "need:" + subject["need"], "need": subject["need"]}
+    if live:
+        row.update(session=live["session"], block=live["block"], name=live["name"] or live["id"])
+    elif subject["urls"]:
+        row["url"] = subject["urls"][0]
+    return row
+
+
+def detail_model(project, kind, subject, prs, tasks, now):
+    if kind in ("task", "next"):
+        lines = task_lines(project, subject, prs, now)
+    elif kind == "pr":
+        owner = next((t["id"] for t in tasks if subject in t["prs"]), "watched")
+        lines = pr_lines(subject, prs.get(subject), owner)
+    else:
+        lines = need_lines(project, subject, prs, now)
+    lines = [plain(line) for line in lines]
+    return lines[:DETAIL_LINES] + (["… %d more lines" % (len(lines) - DETAIL_LINES)] if len(lines) > DETAIL_LINES else [])
+
+
 class DashState:
     """What the live dashboard shows, re-read when the project's files change and PRs re-fetched in the background."""
 
@@ -871,16 +1008,19 @@ class DashState:
 
     def model(self):
         """The dashboard as the Lua block draws it: the lines at each detail level, and what each line opens."""
-        variants = []
+        variants, details, now = [], {}, time.time()
         for detail in (2, 1, 0):
             lines = build(self.project, self.st, self.tasks, self.prs, self.stamp[0], detail, self.moved, True, False)
-            rows = {str(i): {"task": t["id"], "name": t["name"] or t["id"], "session": t["session"], "block": t["block"]}
-                    for i, t in CLICKS.items()}
-            rows.update({str(i): {"url": url} for i, url in PR_ROWS.items()})
+            rows = {}
+            for i, (kind, subject) in ROWS.items():
+                row = row_model(kind, subject)
+                rows[str(i)] = row
+                if row["key"] not in details:
+                    details[row["key"]] = detail_model(self.project, kind, subject, self.prs, self.tasks, now)
             variants.append({"lines": lines, "rows": rows})
         m = meta(self.project)
         working = [t for t in self.tasks if t["state"] in LIVE and t["runner"]]
-        return {"v": 1, "variants": variants,
+        return {"v": 1, "variants": variants, "details": details,
                 "coordinator": {"session": m.get("coordinator_session"), "block": m.get("coordinator_block"),
                                 "agent": m.get("coordinator_agent") or "claude"},
                 "agents": list(dict.fromkeys(t["runner"].split(" ")[0] for t in working))}

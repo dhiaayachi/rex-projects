@@ -45,7 +45,7 @@ local function width(line)
 end
 
 local function row_key(row)
-  return row.task and ("task:" .. row.task) or ("url:" .. tostring(row.url))
+  return row.key or (row.task and ("task:" .. row.task)) or ("url:" .. tostring(row.url))
 end
 
 local function login_env(self)
@@ -147,7 +147,9 @@ local function focus(self, session, block, what)
 end
 
 local function open(self, row)
-  if row.task then
+  if row.block then
+    focus(self, row.session, row.block, row.name or row.task)
+  elseif row.task then
     focus(self, row.session, row.block, row.name or row.task)
   elseif row.url then
     local ok, r = pcall(rex.exec, { "rex", "open", row.url }, { env = login_env(self) })
@@ -182,13 +184,61 @@ local methods = {
     focus(self, c.session, c.block, "the coordinator")
   end },
   refresh = { title = "Re-read every PR now", keys = { "r" }, run = function(self) poll(self, true) end },
+  details = { title = "Show or hide the detail pane", keys = { "d" },
+              run = function(self) self.state.hide_detail = not self.state.hide_detail; changed(self) end },
+  detail_down = { title = "Scroll the details down", keys = { "J", "page_down" },
+                  run = function(self) if self.cache.tv then self.cache.tv:scroll(self.cache.page or 5) end end },
+  detail_up = { title = "Scroll the details up", keys = { "K", "page_up" },
+                run = function(self) if self.cache.tv then self.cache.tv:scroll(-(self.cache.page or 5)) end end },
+  open_link = { title = "Open the selected item's PR in the browser", keys = { "o" }, run = function(self)
+    local row = selected_row(self)
+    if row and row.url then open(self, { url = row.url }) else flash(self, "no PR on this line") end
+  end },
 }
 for n = 1, 9 do methods["worker" .. n] = jump(n) end
 
+-- The detail pane goes beside the list in a wide pane and under it in a tall one.
+local function split(self, body)
+  if self.state.hide_detail then return body, nil, nil end
+  if body.width >= 120 then
+    local list, detail = body:cut_left(math.floor(body.width * 0.55))
+    return list, detail, "right"
+  end
+  if body.height >= 18 then
+    local list, detail = body:cut_top(body.height - math.max(7, math.floor(body.height * 0.4)))
+    return list, detail, "below"
+  end
+  return body, nil, nil
+end
+
+local function draw_detail(self, frame, side)
+  local dim = sty(false, true, nil, false)
+  if side == "right" then
+    local rule
+    rule, frame = frame:cut_left(2)
+    for y = 1, rule.height do rule:print(1, y, dim("│")) end
+  end
+  local head, text = frame:cut_top(1)
+  local key = self.state.sel or ""
+  local body = table.concat(((self.cache.model or {}).details or {})[key] or { "nothing selected" }, "\n")
+  if self.cache.tv_key ~= key then
+    self.cache.tv = rex.tui.text_view{ text = body, wrap = true }
+    self.cache.tv_key = key
+  elseif self.cache.tv.text ~= body then
+    self.cache.tv.text = body
+  end
+  local title = " DETAILS "
+  head:print(1, 1, sty(true, false, nil, false)(title), dim(string.rep("─", math.max(0, head.width - #title))))
+  self.cache.page = math.max(1, text.height - 2)
+  text:text_view(self.cache.tv)
+end
+
 local function draw(self, frame)
   local body, bottom = frame:cut_bottom(1)
-  local hints = { { key = "j/k", label = "select" }, { key = "enter", label = "open" }, { key = "c", label = "coordinator" },
-                  { key = "?", label = "keys" } }
+  local hints = { { key = "j/k", label = "select" }, { key = "enter", label = "open" },
+                  { key = "d", label = self.state.hide_detail and "details" or "hide details" } }
+  if not self.state.hide_detail then hints[#hints + 1] = { key = "J/K", label = "scroll details" } end
+  hints[#hints + 1] = { key = "?", label = "keys" }
   if self.cache.flash then hints = { { key = "!", label = self.cache.flash } } end
   bottom:hints(hints)
   local m = self.cache.model
@@ -196,7 +246,8 @@ local function draw(self, frame)
     body:print(1, 1, self.cache.error or ("reading " .. tostring((self.options or {}).project) .. " ..."))
     return
   end
-  local room = body.height - (self.cache.error and 1 or 0)
+  local list, detail, side = split(self, body)
+  local room = list.height - (self.cache.error and 1 or 0)
   local v
   for _, cand in ipairs(m.variants or {}) do
     v = cand
@@ -208,24 +259,43 @@ local function draw(self, frame)
     local first = selectable(self)[1]
     self.state.sel = first and row_key(first.row) or nil
   end
-  local y, shown = 1, #v.lines
-  if shown > room then shown = room - 1 end
-  for i = 1, shown do
+  -- The title lines stay put; the rest scrolls so the selected line stays on screen.
+  local head = 0
+  while head < #v.lines and head < 4 and v.lines[head + 1] ~= "" do head = head + 1 end
+  local function line_at(y, i)
     local line, row = v.lines[i], v.rows[tostring(i - 1)]
     local selected = row and row_key(row) == self.state.sel
     local parts = spans(line, selected)
-    if #parts > 0 then body:print(1, y, unpack(parts)) end
+    if #parts > 0 then list:print(1, y, unpack(parts)) end
     if selected then
       local w = width(line)
-      if w < body.width then body:print(w + 1, y, sty(false, false, nil, true)(string.rep(" ", body.width - w))) end
+      if w < list.width then list:print(w + 1, y, sty(false, false, nil, true)(string.rep(" ", list.width - w))) end
+    end
+  end
+  for i = 1, head do line_at(i, i) end
+  local at, first, count = head + 1, head + 1, room - head
+  for i = first, #v.lines do
+    local row = v.rows[tostring(i - 1)]
+    if row and row_key(row) == self.state.sel then at = i end
+  end
+  local top, last = first, #v.lines
+  if #v.lines - head > count then
+    top = math.max(first, math.min(at - math.floor(count / 3), #v.lines - count + 1))
+    last = math.min(#v.lines, top + count - 1)
+  end
+  local y = head + 1
+  for i = top, last do
+    if i == top and top > first then
+      list:print(1, y, sty(false, true, nil, false)("↑ " .. (top - first) .. " more lines"))
+    elseif i == last and last < #v.lines then
+      list:print(1, y, sty(false, true, nil, false)("↓ " .. (#v.lines - last + 1) .. " more lines"))
+    else
+      line_at(y, i)
     end
     y = y + 1
   end
-  if shown < #v.lines then
-    body:print(1, y, sty(false, true, nil, false)("... " .. (#v.lines - shown) .. " more lines, enlarge the pane"))
-    y = y + 1
-  end
-  if self.cache.error then body:print(1, body.height, sty(true, false, 1, false)(self.cache.error)) end
+  if self.cache.error then list:print(1, list.height, sty(true, false, 1, false)(self.cache.error)) end
+  if detail then draw_detail(self, detail, side) end
 end
 
 rex.block_type{

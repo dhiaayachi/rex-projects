@@ -105,8 +105,11 @@ user, something you read on GitHub or Linear, something you did yourself.
 
 - `waiting_on_user` lists what the user owes now, most urgent first. Write each line as
   `<action the user takes> | <detail>`: the dashboard shows only the part before ` | `, so make it say
-  what to do and on what ("#7954: go to apply?"). Name the PR as `repo#number` or by URL, so the
-  dashboard can tell when it merges. A line that is no longer true is worse than a missing one.
+  what to do and on what ("#7954: go to apply?"). The detail pane shows the rest when the user selects
+  the line, so put there what they need to answer without asking you: the options, your
+  recommendation and the evidence, with links. Split long detail into parts with more ` | `: each
+  part starts a new paragraph. Name the PR as `repo#number` or by URL, so the dashboard can tell
+  when it merges. A line that is no longer true is worse than a missing one.
 - The dashboard adds on its own, without a line from you: blocked or failed tasks, PRs approved and
   ready to merge, and PRs with changes requested. It marks a waiting line `stale?` once a PR it names
   has merged or closed. Those marks mean your files are behind: fix them.
