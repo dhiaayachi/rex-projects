@@ -1505,12 +1505,43 @@ def ask(question, default=""):
     return answer or default
 
 
+def conf_keys():
+    """The settings rex-proj.conf sets."""
+    try:
+        with open(CONFIG) as f:
+            return {line.partition("=")[0].strip() for line in f if "=" in line and not line.lstrip().startswith("#")}
+    except OSError:
+        return set()
+
+
+def unanswered():
+    """The setup questions whose answer is not saved yet, such as those a newer rex-proj added."""
+    have, raw = conf_keys(), read_json(ROUTES_FILE, None)
+    routes = set(raw) if isinstance(raw, dict) else set()
+    new = [k for k in ("REX_COORDINATOR_AGENT", "REX_WORKER_AGENT") if k not in have]
+    new += ["route " + level for level in DIFFICULTIES if level not in routes]
+    return new + ["REX_POLICY_" + key.upper() for key in POLICY if "REX_POLICY_" + key.upper() not in have]
+
+
 def cmd_setup(a):
     """Writes the worker settings to rex-proj.conf and the auto-mode routes file."""
     found = [x for x in AGENTS if agent_bin(x)]
     if not found:
         sys.exit("no worker agent installed: install one of %s" % ", ".join(AGENTS))
+    todo = unanswered() if a.new else None
+    fresh = lambda key: todo is None or key in todo
+    if todo == []:
+        print("setup: nothing new to answer")
+        return
     interactive = not a.yes and sys.stdin.isatty() and not (a.agent or a.route or a.rule or a.coordinator)
+    if todo and not interactive and not (a.agent or a.route or a.rule or a.coordinator):
+        current = policy_values()
+        print("setup: new settings, in use with their default until answered:")
+        for key in todo:
+            rule = key[len("REX_POLICY_"):].lower() if key.startswith("REX_POLICY_") else None
+            print("  %s" % ("rule %s=%s: %s" % (rule, current[rule], POLICY[rule][0]) if rule else key))
+        print("Ask the user, then run rex-proj setup with --rule/--route/--agent/--coordinator, or setup --new in a terminal.")
+        return
     agent, model, effort = a.agent, a.model, a.effort
     routes = {}
     for item in a.route or []:
@@ -1523,16 +1554,20 @@ def cmd_setup(a):
     lead = (a.coordinator or "").lower() or None
     if interactive:
         print("Installed agents: " + ", ".join(found))
-        lead = ask("Coordinator agent, plans with you and runs the workers (%s)" % ", ".join(found),
-                   os.environ.get("REX_COORDINATOR_AGENT") or ("claude" if "claude" in found else found[0])).lower()
-        agent = ask("Default worker agent (%s or auto)" % ", ".join(found), "auto" if len(found) > 1 else found[0])
-        if agent != "auto":
-            model = ask("Default model (empty: the agent's default)") or None
-            effort = ask("Default effort (empty: the agent's default)") or None
+        if fresh("REX_COORDINATOR_AGENT"):
+            lead = ask("Coordinator agent, plans with you and runs the workers (%s)" % ", ".join(found),
+                       os.environ.get("REX_COORDINATOR_AGENT") or ("claude" if "claude" in found else found[0])).lower()
+        if fresh("REX_WORKER_AGENT"):
+            agent = ask("Default worker agent (%s or auto)" % ", ".join(found), "auto" if len(found) > 1 else found[0])
+            if agent != "auto":
+                model = ask("Default model (empty: the agent's default)") or None
+                effort = ask("Default effort (empty: the agent's default)") or None
         saved, error = load_routes() if os.path.exists(ROUTES_FILE) else (builtin, None)
         saved = builtin if error else saved
-        print("Auto-mode routes, first installed agent wins. Format: agent,model,effort; agent,model,effort")
-        for level in DIFFICULTIES:
+        levels = [level for level in DIFFICULTIES if fresh("route " + level)]
+        if levels:
+            print("Auto-mode routes, first installed agent wins. Format: agent,model,effort; agent,model,effort")
+        for level in levels:
             answer = ask("  %s" % level, show(saved[level]))
             routes[level] = [parse_route(r) for r in answer.split(";") if r.strip()]
     rules = {}
@@ -1543,10 +1578,12 @@ def cmd_setup(a):
             sys.exit("bad --rule %r: use one of %s" % (item, "; ".join(
                 "%s=%s" % (k, "|".join(c)) for k, (q, c) in POLICY.items())))
         rules[key] = value
-    if interactive:
+    asked = [key for key in POLICY if fresh("REX_POLICY_" + key.upper())]
+    if interactive and asked:
         print("Rules for workers (written to each project's rules.md, editable there):")
         current = policy_values()
-        for key, (question, choices) in POLICY.items():
+        for key in asked:
+            question, choices = POLICY[key]
             answer = ask("  %s (%s)" % (question, ", ".join(choices)), current[key]).lower()
             while answer not in choices:
                 answer = ask("  use one of %s" % ", ".join(choices), current[key]).lower()
@@ -1592,6 +1629,45 @@ def cmd_setup(a):
     shown = ROUTE_KEYS if policy_values()["review"] != "off" else DIFFICULTIES
     for level, pick in ((lv, next((r for r in load_routes()[0][lv] if agent_bin(r["agent"])), None)) for lv in shown):
         print("auto %s -> %s" % (level, runner_label(dict({"model": None, "effort": None}, **pick)) if pick else "nothing"))
+
+
+def cmd_upgrade(a):
+    """Updates rex-projects: pulls its checkout, links what it installs, asks the setup questions added since,
+    and brings every project's rules.md up to date."""
+    repo = os.path.dirname(os.path.dirname(os.path.realpath(SELF)))
+    git = lambda *args: subprocess.run(["git", "-C", repo] + list(args), capture_output=True, text=True)
+    if not a.no_pull:
+        if git("rev-parse", "--is-inside-work-tree").returncode:
+            sys.exit("%s is not a git checkout: update it by hand, then run rex-proj upgrade --no-pull" % repo)
+        if git("status", "--porcelain", "--untracked-files=no").stdout.strip():
+            sys.exit("%s has uncommitted changes: commit or drop them first" % repo)
+        branch = git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        before = git("rev-parse", "HEAD").stdout.strip()
+        pulled = git("pull", "--ff-only")
+        if pulled.returncode:
+            lines = [l for l in (pulled.stderr or pulled.stdout).splitlines() if l.strip() and not l.startswith("hint:")]
+            sys.exit("git pull --ff-only failed in %s: %s" % (repo, lines[-1] if lines else "exit %d" % pulled.returncode))
+        after = git("rev-parse", "HEAD").stdout.strip()
+        if before == after:
+            print("rex-projects: %s is up to date" % branch)
+        else:
+            print("rex-projects: %s updated:" % branch)
+            print(git("log", "--oneline", "%s..%s" % (before, after)).stdout.rstrip())
+        sys.stdout.flush()
+        os.execv(SELF, [SELF, "upgrade", "--no-pull"] + (["--yes"] if a.yes else []))
+    subprocess.run(["bash", os.path.join(repo, "install.sh"), "--no-setup"], check=False)
+    subprocess.run([SELF, "setup", "--new"] + (["--yes"] if a.yes else []), check=False)
+    updated = 0
+    for project in sorted(os.listdir(STATE_ROOT)) if os.path.isdir(STATE_ROOT) else []:
+        path = sdir(project, "rules.md")
+        if os.path.isfile(path):
+            before = open(path).read()
+            ensure_policy(project)
+            updated += open(path).read() != before
+    print("rules.md: %d project(s) updated" % updated)
+    print("Running dashboards reload on their own. Running coordinators and workers keep the version they started "
+          "with; new ones get this one.")
+    subprocess.run([SELF, "doctor"], check=False)
 
 
 def cmd_doctor(a):
@@ -1847,8 +1923,13 @@ def main():
     p.add_argument("--rule", action="append", metavar="NAME=VALUE",
                    help="; ".join("%s=%s" % (k, "|".join(c)) for k, (q, c) in POLICY.items()) + " (repeat per rule)")
     p.add_argument("--yes", action="store_true", help="do not ask, even in a terminal")
+    p.add_argument("--new", action="store_true", help="ask only the questions whose answer is not saved yet, such as new ones")
     sub.add_parser("policy", help="print the default rules that rex-proj adds to each project's rules.md").set_defaults(func=cmd_policy)
     sub.add_parser("doctor", help="check that rex, gh, claude, the agents and the state dir are ready").set_defaults(func=cmd_doctor)
+    p = sub.add_parser("upgrade", help="pull rex-projects, relink it, ask new setup questions and update every project's rules.md")
+    p.set_defaults(func=cmd_upgrade)
+    p.add_argument("--no-pull", action="store_true", help="skip git pull: the checkout is already updated")
+    p.add_argument("--yes", action="store_true", help="do not ask; list the new setup questions instead")
     p = add("worker", cmd_worker, "internal: supervises the agent inside a worker pane")
     p.add_argument("task")
     p.add_argument("--limit", type=int, default=0, help="seconds before the agent is stopped; 0 for none")

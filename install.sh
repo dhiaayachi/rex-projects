@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Symlinks the skill, agents and helpers into ~/.claude and ~/.config/rex/bin, then configures the workers.
+# Symlinks the skill, agents and helpers into ~/.claude and ~/.config/rex/bin, then configures the workers
+# (--no-setup skips that: rex-proj upgrade asks only the new questions).
 set -euo pipefail
 D="$(cd "$(dirname "$0")" && pwd)"
 mkdir -p ~/.claude/skills ~/.claude/agents ~/.config/rex/bin
@@ -19,7 +20,9 @@ rex.set("resume.trust.rexproj-worker", { command = { rexproj, "worker", rex.matc
 LUA
 fi
 command -v rex >/dev/null && rex config reload >/dev/null 2>&1 || true
-if [ -t 0 ]; then
+if [ "${1:-}" = "--no-setup" ]; then
+  :
+elif [ -t 0 ]; then
   ~/.config/rex/bin/rex-proj setup
 else
   echo "Linked. Next: ask the user for the coordinator agent (claude, codex or opencode), the default worker agent"

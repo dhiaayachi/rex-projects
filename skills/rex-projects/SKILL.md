@@ -27,6 +27,9 @@ P="$HOME/.config/rex/bin/rex-proj"
 REX=${REX_BIN:-$(command -v rex || echo "$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex")}
 ```
 
+When the user asks to upgrade or update rex-projects, run `"$P" upgrade --yes`. If it lists new setup
+questions, ask the user each one and write the answers with `"$P" setup` flags.
+
 Run `"$P" doctor` first. If it exits 1, tell the user what it reports as FAIL and stop. If it reports no
 routes file, worker settings were never chosen: ask the user for the default worker agent (`claude`, `codex`,
 `opencode` or `auto`), the auto-mode routes and the worker rules (`"$P" setup --help` lists them), write them
