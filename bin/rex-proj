@@ -100,7 +100,8 @@ POLICY = {
         "on": "Every comment or message you post says it was written by an AI agent on the user's behalf.",
         "off": "Post comments and messages without an AI attribution line.",
     }),
-    "review": ("Should every change get an adversarial review by a different harness or model?", {
+    "review": ("Adversarial review: should a second worker on another harness (Codex for Claude, Claude for Codex) "
+               "review every pushed change before it counts as done?", {
         "every-change": "Every task that pushes a change gets an adversarial review task (`rex-proj start --review-of`), "
                         "run by a different harness than the author, or at least a different model. The change is not "
                         "done, and nothing asks the user to merge or apply it, until a review returns VERDICT: pass.",
@@ -115,6 +116,9 @@ POLICY = {
 POLICY_DEFAULTS = {"bot_reviews": "fix-and-reply", "human_reviews": "user", "merge": "brief", "attribution": "on",
                    "review": "every-change", "branch_update": "rebase"}
 POLICY_START, POLICY_END = "<!-- rex-proj policy: start -->", "<!-- rex-proj policy: end -->"
+POLICY_KEYS_RE = re.compile(r"<!-- rex-proj policy keys: ([\w,]*) -->\n?")
+# The rules of blocks written before rules.md recorded its keys.
+POLICY_FIRST_KEYS = ("bot_reviews", "human_reviews", "merge", "attribution", "branch_update")
 ICONS = {"claude": ("\033[38;5;209m", "✻"), "codex": ("\033[97m", "◎"), "opencode": ("\033[38;5;111m", "▣")}
 ROUTES_FILE = os.environ.get("REX_WORKER_ROUTES", os.path.join(HOME, ".config/rex/rex-proj-routes.json"))
 DEFAULT_ROUTES = {
@@ -1206,11 +1210,12 @@ def policy_text(values=None):
     lines = [POLICY_START, "## Defaults from rex-proj setup", "",
              "Rules below this block, or a later change to one of these lines, win over these defaults.", ""]
     lines += ["- " + POLICY[key][1][values[key]] for key in POLICY]
-    return "\n".join(lines + [POLICY_END]) + "\n"
+    return "\n".join(lines + ["<!-- rex-proj policy keys: %s -->" % ",".join(POLICY), POLICY_END]) + "\n"
 
 
 def ensure_policy(project):
-    """Adds the setup defaults to the project's rules.md once; later edits to the file are kept."""
+    """Adds the setup defaults to the project's rules.md, and later the rules a newer rex-proj added to them;
+    the user's edits to the file are kept."""
     path = sdir(project, "rules.md")
     try:
         with open(path) as f:
@@ -1219,6 +1224,18 @@ def ensure_policy(project):
         text = ""
     if POLICY_START not in text:
         write_text(path, policy_text() + ("\n" + text if text else ""))
+        return
+    if POLICY_END not in text:
+        return
+    m = POLICY_KEYS_RE.search(text)
+    known = m.group(1).split(",") if m else POLICY_FIRST_KEYS
+    values = policy_values()
+    missing = [key for key in POLICY if key not in known]
+    if missing:
+        text = POLICY_KEYS_RE.sub("", text, 1)
+        lines = "".join("- " + POLICY[key][1][values[key]] + "\n" for key in missing)
+        keys = "<!-- rex-proj policy keys: %s -->\n" % ",".join(list(known) + missing)
+        write_text(path, text.replace(POLICY_END, lines + keys + POLICY_END, 1))
 
 
 def cmd_policy(a):
@@ -1512,12 +1529,11 @@ def cmd_setup(a):
         if agent != "auto":
             model = ask("Default model (empty: the agent's default)") or None
             effort = ask("Default effort (empty: the agent's default)") or None
-        current, error = load_routes() if os.path.exists(ROUTES_FILE) else (builtin, None)
-        current = builtin if error else current
+        saved, error = load_routes() if os.path.exists(ROUTES_FILE) else (builtin, None)
+        saved = builtin if error else saved
         print("Auto-mode routes, first installed agent wins. Format: agent,model,effort; agent,model,effort")
-        for level in ROUTE_KEYS:
-            answer = ask("  %s" % (level if level != "review" else "review (adversarial reviewers, another harness than the author wins)"),
-                         show(current[level]))
+        for level in DIFFICULTIES:
+            answer = ask("  %s" % level, show(saved[level]))
             routes[level] = [parse_route(r) for r in answer.split(";") if r.strip()]
     rules = {}
     for item in a.rule or []:
@@ -1535,6 +1551,10 @@ def cmd_setup(a):
             while answer not in choices:
                 answer = ask("  use one of %s" % ", ".join(choices), current[key]).lower()
             rules[key] = answer
+            if key == "review" and answer != "off":
+                print("  Reviewers, first installed one on another harness than the author wins. Format as for routes.")
+                answer = ask("    review", show(saved["review"]))
+                routes["review"] = [parse_route(r) for r in answer.split(";") if r.strip()]
     if rules:
         set_conf({"REX_POLICY_" + k.upper(): v for k, v in rules.items()})
         os.environ.update({"REX_POLICY_" + k.upper(): v for k, v in rules.items()})
@@ -1569,7 +1589,8 @@ def cmd_setup(a):
         print("wrote " + ROUTES_FILE)
     else:
         print("kept %s (pass --route or --force to change it)" % ROUTES_FILE)
-    for level, pick in ((lv, next((r for r in load_routes()[0][lv] if agent_bin(r["agent"])), None)) for lv in ROUTE_KEYS):
+    shown = ROUTE_KEYS if policy_values()["review"] != "off" else DIFFICULTIES
+    for level, pick in ((lv, next((r for r in load_routes()[0][lv] if agent_bin(r["agent"])), None)) for lv in shown):
         print("auto %s -> %s" % (level, runner_label(dict({"model": None, "effort": None}, **pick)) if pick else "nothing"))
 
 

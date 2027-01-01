@@ -136,8 +136,8 @@ A project can override the default (the coordinator asks while planning), and a 
 
 ### Adversarial review
 
-Every change a worker pushes gets a review by a second worker on a different harness: a Claude-written change is
-reviewed by Codex and a Codex-written one by Claude. The reviewer changes nothing; it hunts for real failures, backs
+On by default, and `setup` asks whether to keep it. Every change a worker pushes gets a review by a second worker on
+a different harness: a Claude-written change is reviewed by Codex and a Codex-written one by Claude. The reviewer changes nothing; it hunts for real failures, backs
 each finding with evidence and ends with `VERDICT: pass` or `VERDICT: changes`. The coordinator judges the findings,
 starts a fix task and a new review for the ones it accepts, and asks you to merge or apply only once a review passes.
 
@@ -148,7 +148,8 @@ author's wins, else one on another model. Built-in: Codex `high`, then Claude `o
 { "review": [{"agent": "codex", "effort": "xhigh"}, {"agent": "claude", "model": "opus", "effort": "high"}] }
 ```
 
-Turn it off with the `review` rule.
+Turn it off with the `review` rule (`rex-proj setup`, or `--rule review=off`), for all projects or in one project's
+`rules.md`.
 
 > Codex and opencode support, as coordinator or worker, is experimental: their command-line flags for model and effort have not been
 > tested against every version. If yours differ, add flags with `REX_CODEX_ARGS` / `REX_OPENCODE_ARGS`.
